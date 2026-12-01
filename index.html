@@ -551,11 +551,19 @@
 
         <!-- Application Script -->
         <script>
-            // Actual System Today Date Context
-            const TODAY = new Date();
-            const TODAY_YEAR = TODAY.getFullYear();
-            const TODAY_MONTH = TODAY.getMonth();
-            const TODAY_DATE = TODAY.getDate();
+            // Actual System Today Date Context (dinamik yangilanadi)
+            let TODAY = new Date();
+            let TODAY_YEAR = TODAY.getFullYear();
+            let TODAY_MONTH = TODAY.getMonth();
+            let TODAY_DATE = TODAY.getDate();
+
+            function refreshTodayContext() {
+                TODAY = new Date();
+                TODAY_YEAR = TODAY.getFullYear();
+                TODAY_MONTH = TODAY.getMonth();
+                TODAY_DATE = TODAY.getDate();
+                state.currentDate = TODAY;
+            }
 
             // Theme State
             const themeState = {
@@ -607,7 +615,9 @@
                 selectedMonth: TODAY_MONTH,
                 isEditMode: false,
                 selectedColor: 'indigo',
-                habits: []
+                habits: [],
+                updatedAt: 0,
+                hasLocalChange: false
             };
 
             const COLOR_MAP = {
@@ -678,14 +688,70 @@
                 render();
             }
 
+            const CLOUD_CHUNK_SIZE = 3200; // Telegram CloudStorage 4096 bayt limitidan xavfsiz past
+
+            function syncToCloudStorage(dataStr, updatedAt) {
+                const cloud = window.Telegram && window.Telegram.WebApp && window.Telegram.WebApp.CloudStorage;
+                if (!cloud) return;
+
+                try {
+                    if (dataStr.length <= CLOUD_CHUNK_SIZE) {
+                        cloud.setItem('habit_tracker_state', dataStr, (err) => {
+                            if (err) console.warn('CloudStorage setItem error:', err);
+                        });
+                        cloud.setItem('habit_tracker_meta', JSON.stringify({ chunks: 0, updatedAt }), (err) => {
+                            if (err) console.warn('CloudStorage meta error:', err);
+                        });
+                    } else {
+                        const chunks = [];
+                        for (let i = 0; i < dataStr.length; i += CLOUD_CHUNK_SIZE) {
+                            chunks.push(dataStr.slice(i, i + CLOUD_CHUNK_SIZE));
+                        }
+                        chunks.forEach((chunk, idx) => {
+                            cloud.setItem(`habit_tracker_c_${idx}`, chunk, (err) => {
+                                if (err) console.warn(`CloudStorage chunk ${idx} error:`, err);
+                            });
+                        });
+                        cloud.setItem('habit_tracker_meta', JSON.stringify({ chunks: chunks.length, updatedAt }), (err) => {
+                            if (err) console.warn('CloudStorage meta error:', err);
+                        });
+                    }
+                } catch (e) {
+                    console.warn('CloudStorage sync failed:', e);
+                }
+            }
+
+            function applyCloudDataIfNewer(parsed, localFound) {
+                if (!parsed || !Array.isArray(parsed.habits)) return;
+                // Agar foydalanuvchi allaqachon bu sessiyada o'zgartirish qilgan bo'lsa, ustiga yozmaymiz
+                if (state.hasLocalChange) return;
+
+                const cloudUpdatedAt = typeof parsed.updatedAt === 'number' ? parsed.updatedAt : 0;
+                const localUpdatedAt = localFound ? state.updatedAt : -1;
+
+                if (cloudUpdatedAt > localUpdatedAt && parsed.habits.length > 0) {
+                    state.habits = parsed.habits;
+                    state.updatedAt = cloudUpdatedAt;
+                    safeSave('habit_tracker_state', { habits: state.habits, updatedAt: state.updatedAt });
+                    render();
+                } else if (localFound && state.updatedAt > cloudUpdatedAt) {
+                    // LocalStorage yangiroq bo'lsa, CloudStorage-ni yangilab qo'yamiz
+                    const dataStr = JSON.stringify({ habits: state.habits, updatedAt: state.updatedAt });
+                    syncToCloudStorage(dataStr, state.updatedAt);
+                }
+            }
+
             // Local Storage & Telegram CloudStorage Integration
             function loadState() {
+                let localFound = false;
                 try {
                     const saved = localStorage.getItem('habit_tracker_state');
                     if (saved) {
                         const parsed = JSON.parse(saved);
                         if (parsed && Array.isArray(parsed.habits) && parsed.habits.length > 0) {
                             state.habits = parsed.habits;
+                            state.updatedAt = typeof parsed.updatedAt === 'number' ? parsed.updatedAt : 0;
+                            localFound = true;
                         } else {
                             seedInitialData();
                         }
@@ -693,21 +759,53 @@
                         seedInitialData();
                     }
 
-                    // Telegram CloudStorage-dan qo'shimcha tekshirish
-                    if (window.Telegram && window.Telegram.WebApp && window.Telegram.WebApp.CloudStorage) {
-                        window.Telegram.WebApp.CloudStorage.getItem('habit_tracker_state', (err, value) => {
-                            if (!err && value) {
-                                const parsed = JSON.parse(value);
-                                if (parsed && Array.isArray(parsed.habits) && parsed.habits.length > 0) {
-                                    state.habits = parsed.habits;
-                                    localStorage.setItem('habit_tracker_state', value);
-                                    render();
+                    // Telegram CloudStorage-dan xavfsiz sinxronlash (eski ma'lumot bilan ustiga yozmaydi)
+                    const cloud = window.Telegram && window.Telegram.WebApp && window.Telegram.WebApp.CloudStorage;
+                    if (cloud) {
+                        cloud.getItem('habit_tracker_meta', (metaErr, metaRaw) => {
+                            if (!metaErr && metaRaw) {
+                                try {
+                                    const meta = JSON.parse(metaRaw);
+                                    if (meta && meta.chunks > 0) {
+                                        const keys = [];
+                                        for (let i = 0; i < meta.chunks; i++) keys.push(`habit_tracker_c_${i}`);
+                                        cloud.getItems(keys, (chunkErr, values) => {
+                                            if (!chunkErr && values) {
+                                                let combined = '';
+                                                for (let i = 0; i < meta.chunks; i++) {
+                                                    if (typeof values[`habit_tracker_c_${i}`] !== 'string') return;
+                                                    combined += values[`habit_tracker_c_${i}`];
+                                                }
+                                                try {
+                                                    const parsed = JSON.parse(combined);
+                                                    applyCloudDataIfNewer(parsed, localFound);
+                                                } catch (e) {
+                                                    console.warn('CloudStorage chunk parse error:', e);
+                                                }
+                                            }
+                                        });
+                                        return;
+                                    }
+                                } catch (e) {
+                                    console.warn('CloudStorage meta parse error:', e);
                                 }
                             }
+                            // Oddiy (chunklanmagan) kalitdan o'qish
+                            cloud.getItem('habit_tracker_state', (err, value) => {
+                                if (!err && value) {
+                                    try {
+                                        const parsed = JSON.parse(value);
+                                        applyCloudDataIfNewer(parsed, localFound);
+                                    } catch (e) {
+                                        console.warn('CloudStorage state parse error:', e);
+                                    }
+                                }
+                            });
                         });
                     }
                 } catch (e) {
                     console.error("Failed to load habit state:", e);
+                    showToast("⚠️ Ma'lumotlarni yuklashda xatolik yuz berdi.", 'warning');
                     if (!state.habits || state.habits.length === 0) {
                         seedInitialData();
                     }
@@ -716,16 +814,16 @@
 
             function saveState() {
                 try {
-                    const dataStr = JSON.stringify({ habits: state.habits });
+                    state.updatedAt = Date.now();
+                    state.hasLocalChange = true;
+                    const dataStr = JSON.stringify({ habits: state.habits, updatedAt: state.updatedAt });
                     // LocalStorage-ga darhol va kafolatli saqlash
                     localStorage.setItem('habit_tracker_state', dataStr);
-                    
-                    // Telegram CloudStorage-ga avtomatik zaxira saqlash
-                    if (window.Telegram && window.Telegram.WebApp && window.Telegram.WebApp.CloudStorage) {
-                        window.Telegram.WebApp.CloudStorage.setItem('habit_tracker_state', dataStr);
-                    }
+                    // Telegram CloudStorage-ga chunking bilan zaxira saqlash
+                    syncToCloudStorage(dataStr, state.updatedAt);
                 } catch (e) {
                     console.error("Failed to save habit state:", e);
+                    showToast("⚠️ Saqlashda xatolik! Xotira to'lgan bo'lishi mumkin.", 'error');
                 }
             }
 
@@ -1325,6 +1423,7 @@
             window.closeHabitModal = closeHabitModal;
 
             window.toggleHabitCheck = function(habitId, dateKey) {
+                refreshTodayContext();
                 // Faqat joriy oy bo'lsa, check qilish mumkin
                 if (state.selectedYear !== TODAY_YEAR || state.selectedMonth !== TODAY_MONTH) return;
 
@@ -1448,6 +1547,18 @@
             }
 
             window.addEventListener('DOMContentLoaded', init);
+            document.addEventListener('visibilitychange', () => {
+                if (document.visibilityState === 'visible') {
+                    const prevDate = TODAY_DATE;
+                    const prevMonth = TODAY_MONTH;
+                    refreshTodayContext();
+                    if (TODAY_DATE !== prevDate || TODAY_MONTH !== prevMonth) {
+                        state.selectedYear = TODAY_YEAR;
+                        state.selectedMonth = TODAY_MONTH;
+                        render();
+                    }
+                }
+            });
         </script>
     </body>
     </html>

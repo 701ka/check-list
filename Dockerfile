@@ -4,6 +4,6 @@ WORKDIR /app
 
 COPY bot.py .
 
-RUN pip install --no-cache-dir "python-telegram-bot[job-queue]"
+RUN pip install --no-cache-dir "python-telegram-bot[job-queue]" tzdata
 
 CMD ["python", "bot.py"]
