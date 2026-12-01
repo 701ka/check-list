@@ -688,6 +688,117 @@
                 render();
             }
 
+            const SUPABASE_URL = 'https://upyedruydpvsweoxzihm.supabase.co';
+            const SUPABASE_KEY = 'sb_publishable_VdhMNljkwKlij1T1GJbRHA_g2hYLv_c';
+
+            function getSupabaseHeaders(extra = {}) {
+                const headers = {
+                    'apikey': SUPABASE_KEY,
+                    'Content-Type': 'application/json',
+                    ...extra
+                };
+                if (SUPABASE_KEY.startsWith('eyJ')) {
+                    headers['Authorization'] = `Bearer ${SUPABASE_KEY}`;
+                }
+                return headers;
+            }
+
+            function getUserKey() {
+                try {
+                    const tgUser = window.Telegram && window.Telegram.WebApp && window.Telegram.WebApp.initDataUnsafe && window.Telegram.WebApp.initDataUnsafe.user;
+                    if (tgUser && tgUser.id) {
+                        return `tg_${tgUser.id}`;
+                    }
+                } catch (e) {}
+                let uid = localStorage.getItem('habit_tracker_browser_uid');
+                if (!uid) {
+                    uid = 'web_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 8);
+                    try { localStorage.setItem('habit_tracker_browser_uid', uid); } catch (e) {}
+                }
+                return uid;
+            }
+
+            let _supabaseSyncTimer = null;
+            let _supabasePending = false;
+
+            async function pushToSupabaseNow() {
+                _supabasePending = false;
+                const userId = getUserKey();
+                try {
+                    const res = await fetch(`${SUPABASE_URL}/rest/v1/habit_progress?on_conflict=user_id`, {
+                        method: 'POST',
+                        keepalive: true,
+                        headers: getSupabaseHeaders({ 'Prefer': 'resolution=merge-duplicates' }),
+                        body: JSON.stringify({
+                            user_id: userId,
+                            habits: state.habits,
+                            theme: themeState,
+                            updated_at: state.updatedAt || Date.now()
+                        })
+                    });
+                    if (!res.ok) {
+                        console.warn('Supabase save HTTP error:', res.status);
+                    }
+                } catch (e) {
+                    console.warn('Supabase save failed (offline?):', e);
+                }
+            }
+
+            function scheduleSupabaseSync(immediate = false) {
+                if (immediate) {
+                    if (_supabaseSyncTimer) clearTimeout(_supabaseSyncTimer);
+                    pushToSupabaseNow();
+                    return;
+                }
+                _supabasePending = true;
+                if (_supabaseSyncTimer) clearTimeout(_supabaseSyncTimer);
+                _supabaseSyncTimer = setTimeout(() => {
+                    pushToSupabaseNow();
+                }, 300);
+            }
+
+            async function loadFromSupabase(localFound) {
+                const userId = getUserKey();
+                try {
+                    const res = await fetch(
+                        `${SUPABASE_URL}/rest/v1/habit_progress?user_id=eq.${encodeURIComponent(userId)}&select=habits,theme,updated_at`,
+                        { headers: getSupabaseHeaders() }
+                    );
+                    if (!res.ok) return;
+                    const rows = await res.json();
+                    if (!Array.isArray(rows) || rows.length === 0) {
+                        // Bazada hali yozuv yo'q — agar localda progress bo'lsa, darhol ko'chiramiz
+                        if (localFound && state.habits.length > 0) {
+                            if (!state.updatedAt) state.updatedAt = Date.now();
+                            scheduleSupabaseSync(true);
+                        }
+                        return;
+                    }
+                    const row = rows[0];
+                    if (state.hasLocalChange) return;
+
+                    const dbUpdatedAt = typeof row.updated_at === 'number' ? row.updated_at : Number(row.updated_at) || 0;
+                    const localUpdatedAt = localFound ? state.updatedAt : -1;
+
+                    if (dbUpdatedAt > localUpdatedAt && Array.isArray(row.habits) && row.habits.length > 0) {
+                        state.habits = row.habits;
+                        state.updatedAt = dbUpdatedAt;
+                        safeSave('habit_tracker_state', { habits: state.habits, updatedAt: state.updatedAt });
+                        if (row.theme && typeof row.theme === 'object' && row.theme.mode) {
+                            Object.assign(themeState, row.theme);
+                            safeSave('habit_tracker_theme', themeState);
+                            applyTheme();
+                        }
+                        render();
+                    } else if (localFound && state.updatedAt > dbUpdatedAt) {
+                        // Local yangiroq — bazani yangilaymiz
+                        scheduleSupabaseSync(true);
+                    }
+                } catch (e) {
+                    console.warn('Supabase load failed:', e);
+                }
+            }
+
             const CLOUD_CHUNK_SIZE = 3200; // Telegram CloudStorage 4096 bayt limitidan xavfsiz past
 
             function syncToCloudStorage(dataStr, updatedAt) {
@@ -803,6 +914,8 @@
                             });
                         });
                     }
+                    // Supabase-dan doimiy bulutli bazani sinxronlash
+                    loadFromSupabase(localFound);
                 } catch (e) {
                     console.error("Failed to load habit state:", e);
                     showToast("⚠️ Ma'lumotlarni yuklashda xatolik yuz berdi.", 'warning');
@@ -821,6 +934,8 @@
                     localStorage.setItem('habit_tracker_state', dataStr);
                     // Telegram CloudStorage-ga chunking bilan zaxira saqlash
                     syncToCloudStorage(dataStr, state.updatedAt);
+                    // Supabase doimiy bazasiga sinxronlash
+                    scheduleSupabaseSync();
                 } catch (e) {
                     console.error("Failed to save habit state:", e);
                     showToast("⚠️ Saqlashda xatolik! Xotira to'lgan bo'lishi mumkin.", 'error');
@@ -841,6 +956,7 @@
             function saveThemeState() {
                 try {
                     localStorage.setItem('habit_tracker_theme', JSON.stringify(themeState));
+                    scheduleSupabaseSync();
                 } catch (e) {
                     console.error("Failed to save theme state:", e);
                 }
@@ -1547,7 +1663,15 @@
             }
 
             window.addEventListener('DOMContentLoaded', init);
+            window.addEventListener('pagehide', () => {
+                if (_supabasePending) {
+                    scheduleSupabaseSync(true);
+                }
+            });
             document.addEventListener('visibilitychange', () => {
+                if (document.visibilityState === 'hidden' && _supabasePending) {
+                    scheduleSupabaseSync(true);
+                }
                 if (document.visibilityState === 'visible') {
                     const prevDate = TODAY_DATE;
                     const prevMonth = TODAY_MONTH;

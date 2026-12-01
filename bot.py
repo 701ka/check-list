@@ -1,12 +1,23 @@
 import os
+import io
 import json
+import calendar
 import logging
 import datetime
 import threading
+import urllib.request
+import urllib.error
+import urllib.parse
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from zoneinfo import ZoneInfo
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, WebAppInfo
 from telegram.ext import ApplicationBuilder, CommandHandler, ContextTypes
+
+try:
+    from PIL import Image, ImageDraw, ImageFont
+    HAS_PIL = True
+except ImportError:
+    HAS_PIL = False
 
 # Logging sozlamalari
 logging.basicConfig(
@@ -15,18 +26,22 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-# @BotFather dan olingan BOT TOKEN va WebApp havolangiz:
+# Telegram va WebApp sozlamalari
 TOKEN = os.environ.get("BOT_TOKEN", "YOUR_TELEGRAM_BOT_TOKEN_HERE")
 WEBAPP_URL = os.environ.get("WEBAPP_URL", "https://your-username.vercel.app/")
 
-# Render restart bo'lganda foydalanuvchilar yo'qolmasligi uchun env dan doimiy ID lar
-# Masalan: DEFAULT_USER_IDS="123456789" yoki "123456789,987654321"
+# Supabase sozlamalari
+SUPABASE_URL = os.environ.get("SUPABASE_URL", "https://upyedruydpvsweoxzihm.supabase.co").rstrip("/")
+SUPABASE_KEY = os.environ.get("SUPABASE_KEY", "sb_publishable_VdhMNljkwKlij1T1GJbRHA_g2hYLv_c")
+DB_LIMIT_MB = 500.0
+DB_WARN_MB = 450.0
+
+#ixtiyoriy: zaxira ID lar
 DEFAULT_USER_IDS_RAW = os.environ.get("DEFAULT_USER_IDS", "")
 
 # Toshkent vaqt mintaqasi (UTC+5)
 TIMEZONE = ZoneInfo("Asia/Tashkent")
 
-# Foydalanuvchilar ID sini va yuborilgan eslatmalarni saqlash fayllari
 USERS_FILE = "users.json"
 SENT_LOG_FILE = "sent_log.json"
 
@@ -36,24 +51,60 @@ REMINDER_SLOTS = [
     ("evening", 21, 0),
 ]
 
-REMINDER_MESSAGES = {
-    "morning": (
-        "🌅 *Xayrli tong!*\n\n"
-        "Yangi kun — yangi imkoniyatlar! Bugungi rejalaringiz va odatlaringizni ko'zdan kechirib, "
-        "kunni samarali boshlang. 💪"
-    ),
-    "afternoon": (
-        "☀️ *Kun yarmi o'tdi!*\n\n"
-        "Ishlar qanday ketyapti? Bugun bajargan odatlaringizni *Habit Tracker*'ga belgilab qo'yishni unutmang! 📝"
-    ),
-    "evening": (
-        "🌙 *Kun yakunlanmoqda!*\n\n"
-        "Bugun o'zingiz uchun nimalar qildingiz? Kech bo'lmasdan qilgan barcha odatlaringizni belgilang "
-        "va natijangizni ko'ring! 🔥"
-    ),
+REMINDER_TITLES = {
+    "morning": "🌅 *Xayrli tong!*",
+    "afternoon": "☀️ *Kun yarmi o'tdi!*",
+    "evening": "🌙 *Kun yakunlanmoqda!*",
+}
+
+REMINDER_BODIES = {
+    "morning": "Yangi kun — yangi imkoniyatlar! Bugungi rejalaringiz va odatlaringizni ko'zdan kechirib, kunni samarali boshlang. 💪",
+    "afternoon": "Ishlar qanday ketyapti? Bugun bajargan odatlaringizni *Habit Tracker*'ga belgilab qo'yishni unutmang! 📝",
+    "evening": "Bugun o'zingiz uchun nimalar qildingiz? Kech bo'lmasdan qilgan barcha odatlaringizni belgilang va natijangizni ko'ring! 🔥",
+}
+
+UZ_MONTHS = [
+    "", "Yanvar", "Fevral", "Mart", "Aprel", "May", "Iyun",
+    "Iyul", "Avgust", "Sentabr", "Oktabr", "Noyabr", "Dekabr"
+]
+
+COLOR_HEX = {
+    "indigo": (99, 102, 241),
+    "emerald": (16, 185, 129),
+    "amber": (245, 158, 11),
+    "rose": (244, 63, 94),
+    "cyan": (6, 182, 212),
 }
 
 _sent_cache: dict[str, set[str]] = {}
+
+
+def supabase_request(method: str, path: str, payload=None, extra_headers=None):
+    """Supabase REST API ga HTTP so'rov yuboradi"""
+    if not SUPABASE_URL or not SUPABASE_KEY:
+        return None
+    url = f"{SUPABASE_URL}{path}"
+    headers = {
+        "apikey": SUPABASE_KEY,
+        "Content-Type": "application/json",
+    }
+    if SUPABASE_KEY.startswith("eyJ"):
+        headers["Authorization"] = f"Bearer {SUPABASE_KEY}"
+    if extra_headers:
+        headers.update(extra_headers)
+
+    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            raw = resp.read().decode("utf-8")
+            return json.loads(raw) if raw else True
+    except urllib.error.HTTPError as e:
+        err_body = e.read().decode("utf-8", errors="ignore")
+        logger.warning(f"Supabase HTTP {e.code} ({path}): {err_body}")
+    except Exception as e:
+        logger.warning(f"Supabase request error ({path}): {e}")
+    return None
 
 
 def parse_default_users() -> set[int]:
@@ -66,28 +117,71 @@ def parse_default_users() -> set[int]:
 
 
 def load_users() -> set[int]:
-    """Env va users.json dan barcha foydalanuvchilar ID larini yuklaydi"""
+    """Supabase, env va users.json dan barcha foydalanuvchilar ID larini yuklaydi"""
     users = parse_default_users()
+
+    # 1. Supabase dan yuklash
+    rows = supabase_request("GET", "/rest/v1/bot_users?select=user_id")
+    if isinstance(rows, list):
+        for r in rows:
+            if "user_id" in r:
+                users.add(int(r["user_id"]))
+
+    # 2. Mahalliy zaxira fayldan yuklash
     if os.path.exists(USERS_FILE):
         try:
             with open(USERS_FILE, "r", encoding="utf-8") as f:
-                data = json.load(f)
-                for uid in data:
+                for uid in json.load(f):
                     users.add(int(uid))
         except Exception as e:
-            logger.error(f"Foydalanuvchilarni yuklashda xatolik: {e}")
+            logger.error(f"users.json yuklashda xatolik: {e}")
     return users
 
 
-def save_user(user_id: int):
-    """Yangi foydalanuvchi ID sini saqlaydi"""
-    users = load_users()
-    users.add(int(user_id))
-    try:
-        with open(USERS_FILE, "w", encoding="utf-8") as f:
-            json.dump(list(users), f)
-    except Exception as e:
-        logger.error(f"Foydalanuvchini saqlashda xatolik: {e}")
+def save_user(user_id: int, first_name: str = "", username: str = ""):
+    """Foydalanuvchini Supabase va mahalliy faylga saqlaydi"""
+    supabase_request(
+        "POST",
+        "/rest/v1/bot_users?on_conflict=user_id",
+        payload={
+            "user_id": int(user_id),
+            "first_name": first_name or "",
+            "username": username or "",
+        },
+        extra_headers={"Prefer": "resolution=merge-duplicates"},
+    )
+
+    users = set()
+    if os.path.exists(USERS_FILE):
+        try:
+            with open(USERS_FILE, "r", encoding="utf-8") as f:
+                users = set(int(x) for x in json.load(f))
+        except Exception:
+            pass
+    if int(user_id) not in users:
+        users.add(int(user_id))
+        try:
+            with open(USERS_FILE, "w", encoding="utf-8") as f:
+                json.dump(list(users), f)
+        except Exception as e:
+            logger.error(f"users.json saqlashda xatolik: {e}")
+
+
+def get_user_habits(user_id: int) -> list:
+    """Supabase dan foydalanuvchining odatlarini oladi"""
+    q = urllib.parse.quote(f"tg_{user_id}")
+    rows = supabase_request("GET", f"/rest/v1/habit_progress?user_id=eq.{q}&select=habits")
+    if isinstance(rows, list) and rows and isinstance(rows[0].get("habits"), list):
+        return rows[0]["habits"]
+    return []
+
+
+def get_db_size_mb() -> float | None:
+    """Supabase bazasi hajmini MB da oladi"""
+    res = supabase_request("POST", "/rest/v1/rpc/get_db_size_mb", payload={})
+    if isinstance(res, (int, float)):
+        return float(res)
+    return None
 
 
 def load_sent_for_date(date_str: str) -> set[str]:
@@ -100,8 +194,8 @@ def load_sent_for_date(date_str: str) -> set[str]:
                 if isinstance(data, dict) and date_str in data:
                     _sent_cache[date_str] = set(data[date_str])
                     return _sent_cache[date_str]
-        except Exception as e:
-            logger.warning(f"Sent log o'qishda xatolik: {e}")
+        except Exception:
+            pass
     _sent_cache[date_str] = set()
     return _sent_cache[date_str]
 
@@ -113,29 +207,159 @@ def mark_sent(date_str: str, period: str):
     try:
         with open(SENT_LOG_FILE, "w", encoding="utf-8") as f:
             json.dump({date_str: list(sent)}, f)
-    except Exception as e:
-        logger.warning(f"Sent log yozishda xatolik: {e}")
+    except Exception:
+        pass
 
 
 def get_webapp_keyboard():
-    """Mini App ni to'liq ekranda ochuvchi tugma"""
     return InlineKeyboardMarkup([
         [InlineKeyboardButton("📊 Habit Tracker-ni ochish", web_app=WebAppInfo(url=WEBAPP_URL))]
     ])
 
 
+def generate_monthly_report_image(habits: list, year: int, month: int) -> io.BytesIO | None:
+    """Oylik progress uchun chiroyli PNG rasm yaratadi"""
+    if not HAS_PIL:
+        return None
+
+    days_in_month = calendar.monthrange(year, month)[1]
+    month_prefix = f"{year}-{month:02d}-"
+    width = 820
+    row_h = 54
+    header_h = 165
+    footer_h = 55
+    habit_count = max(1, len(habits))
+    height = header_h + habit_count * row_h + footer_h
+
+    img = Image.new("RGB", (width, height), (15, 23, 42))  # slate-900
+    draw = ImageDraw.Draw(img)
+
+    try:
+        font_title = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 26)
+        font_sub = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 16)
+        font_bold = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 16)
+        font_small = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 13)
+    except Exception:
+        font_title = ImageFont.load_default()
+        font_sub = ImageFont.load_default()
+        font_bold = ImageFont.load_default()
+        font_small = ImageFont.load_default()
+
+    # Yuqori karta
+    draw.rounded_rectangle([24, 20, width - 24, 140], radius=18, fill=(30, 41, 59))
+    month_title = f"{UZ_MONTHS[month]} {year} — Oylik Hisobot"
+    draw.text((46, 38), month_title, fill=(248, 250, 252), font=font_title)
+
+    total_possible = len(habits) * days_in_month
+    total_done = 0
+    for h in habits:
+        recs = h.get("records") or {}
+        for k, v in recs.items():
+            if v and str(k).startswith(month_prefix):
+                total_done += 1
+
+    overall_pct = round((total_done / total_possible) * 100) if total_possible > 0 else 0
+    draw.text(
+        (46, 82),
+        f"Umumiy natija: {total_done} / {total_possible} belgi ({overall_pct}%)",
+        fill=(148, 163, 184),
+        font=font_sub,
+    )
+
+    # O'ng tomonda katta foiz badge
+    draw.rounded_rectangle([width - 155, 42, width - 46, 118], radius=14, fill=(79, 70, 229))
+    draw.text((width - 130, 64), f"{overall_pct}%", fill=(255, 255, 255), font=font_title)
+
+    # Har bir odat qatori
+    y = header_h
+    if not habits:
+        draw.text((46, y + 10), "Hozircha odatlar qo'shilmagan.", fill=(148, 163, 184), font=font_sub)
+    else:
+        for idx, h in enumerate(habits):
+            name = str(h.get("name", "Odat"))[:30]
+            color_rgb = COLOR_HEX.get(h.get("color", "indigo"), (99, 102, 241))
+            recs = h.get("records") or {}
+            done = sum(1 for k, v in recs.items() if v and str(k).startswith(month_prefix))
+            pct = min(100, round((done / days_in_month) * 100)) if days_in_month > 0 else 0
+
+            # Qator foni
+            draw.rounded_rectangle([24, y, width - 24, y + 42], radius=10, fill=(30, 41, 59))
+            # Rangli nuqta
+            draw.ellipse([38, y + 15, 50, y + 27], fill=color_rgb)
+            # Nomi
+            draw.text((62, y + 11), f"{idx + 1}. {name}", fill=(241, 245, 249), font=font_bold)
+
+            # Progress bar
+            bar_x1, bar_x2 = 420, 690
+            draw.rounded_rectangle([bar_x1, y + 14, bar_x2, y + 28], radius=7, fill=(51, 65, 85))
+            if pct > 0:
+                fill_x2 = bar_x1 + max(12, int((bar_x2 - bar_x1) * pct / 100))
+                draw.rounded_rectangle([bar_x1, y + 14, fill_x2, y + 28], radius=7, fill=color_rgb)
+
+            # Raqamlar
+            draw.text((705, y + 11), f"{done}/{days_in_month} ({pct}%)", fill=(203, 213, 225), font=font_small)
+            y += row_h
+
+    draw.text((46, height - 34), "Habit Tracker Pro • Doimiy progress hisoboti", fill=(100, 116, 139), font=font_small)
+
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    buf.seek(0)
+    return buf
+
+
+async def send_monthly_report_to_user(bot, user_id: int, year: int, month: int, extra_note: str = ""):
+    habits = get_user_habits(user_id)
+    days_in_month = calendar.monthrange(year, month)[1]
+    month_prefix = f"{year}-{month:02d}-"
+
+    total_possible = len(habits) * days_in_month
+    total_done = sum(
+        1 for h in habits for k, v in (h.get("records") or {}).items()
+        if v and str(k).startswith(month_prefix)
+    )
+    pct = round((total_done / total_possible) * 100) if total_possible > 0 else 0
+
+    caption = (
+        f"{extra_note}"
+        f"📊 *{UZ_MONTHS[month]} {year} — Oylik Progress Hisoboti*\n\n"
+        f"✅ Jami bajarilgan: *{total_done} / {total_possible}* (*{pct}%*)\n"
+        f"📋 Faol odatlar soni: *{len(habits)}*"
+    )
+
+    img_buf = generate_monthly_report_image(habits, year, month)
+    try:
+        if img_buf:
+            await bot.send_photo(
+                chat_id=user_id,
+                photo=img_buf,
+                caption=caption,
+                parse_mode="Markdown",
+                reply_markup=get_webapp_keyboard(),
+            )
+        else:
+            await bot.send_message(
+                chat_id=user_id,
+                text=caption,
+                parse_mode="Markdown",
+                reply_markup=get_webapp_keyboard(),
+            )
+    except Exception as e:
+        logger.error(f"Hisobot yuborishda xato ({user_id}): {e}")
+
+
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Start buyrug'i berilganda foydalanuvchini ro'yxatga oladi va Mini App tugmasini yuboradi"""
+    """Start buyrug'i"""
     user = update.effective_user
-    save_user(user.id)
+    save_user(user.id, user.first_name, user.username)
     logger.info(f"/start bosildi: user_id={user.id}, username=@{user.username}")
 
     welcome_text = (
         f"Assalomu alaykum, *{user.first_name}*! 👋\n\n"
         "🎯 *Habit Tracker Pro* ilovasiga xush kelibsiz!\n\n"
-        "✅ Barcha odatlaringiz va natijalaringiz xavfsiz saqlanadi.\n"
-        "⏰ Sizga har kuni *09:00*, *15:00* va *21:00* da eslatmalar yuborib turaman!\n"
-        f"🆔 Sizning ID: `{user.id}`\n\n"
+        "✅ Barcha odatlaringiz va natijalaringiz doimiy bulutli bazada (Supabase) xavfsiz saqlanadi.\n"
+        "⏰ Har kuni *09:00*, *15:00* va *21:00* da shaxsiy eslatmalar yuboraman.\n"
+        "📊 Istalgan payt /report yozib oylik rasmli hisobotni olishingiz mumkin!\n\n"
         "Ilovani ochish uchun pastdagi tugmani bosing 👇"
     )
 
@@ -146,23 +370,50 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 
-async def test_reminder_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Darhol sinov eslatma xabarini yuboradi"""
+async def report_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Oylik rasmli progress hisobotini yuboradi"""
     user = update.effective_user
-    save_user(user.id)
-    users = load_users()
+    save_user(user.id, user.first_name, user.username)
+    now = datetime.datetime.now(TIMEZONE)
+    await send_monthly_report_to_user(context.bot, user.id, now.year, now.month)
+
+
+async def status_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Baza hajmi va bot holatini ko'rsatadi"""
+    user = update.effective_user
+    save_user(user.id, user.first_name, user.username)
+    db_mb = get_db_size_mb()
+    users_count = len(load_users())
+    now_str = datetime.datetime.now(TIMEZONE).strftime("%Y-%m-%d %H:%M")
+    db_text = f"*{db_mb} MB* / {int(DB_LIMIT_MB)} MB" if db_mb is not None else "tekshirib bo'lmadi"
+
+    await update.message.reply_text(
+        f"⚙️ *Bot va Baza Holati*\n\n"
+        f"💾 Baza hajmi: {db_text}\n"
+        f"👥 Foydalanuvchilar: *{users_count}*\n"
+        f"🕒 Toshkent vaqti: *{now_str}*",
+        parse_mode="Markdown",
+    )
+
+
+async def test_reminder_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Sinov eslatmasi"""
+    user = update.effective_user
+    save_user(user.id, user.first_name, user.username)
+    habits = get_user_habits(user.id)
+    today_key = datetime.datetime.now(TIMEZONE).strftime("%Y-%m-%d")
+    done_today = sum(1 for h in habits if (h.get("records") or {}).get(today_key))
     await update.message.reply_text(
         f"🔔 *Sinov eslatmasi!*\n\n"
-        f"Bot faol ishlayapti. Ro'yxatdagi foydalanuvchilar soni: *{len(users)}*\n"
-        f"Sizning ID: `{user.id}`\n"
-        f"Hozirgi Toshkent vaqti: *{datetime.datetime.now(TIMEZONE).strftime('%Y-%m-%d %H:%M')}*",
+        f"Bugungi progress: *{done_today} / {len(habits)}* odat bajarildi.\n"
+        f"Vaqt: *{datetime.datetime.now(TIMEZONE).strftime('%Y-%m-%d %H:%M')}*",
         parse_mode="Markdown",
         reply_markup=get_webapp_keyboard()
     )
 
 
 async def dispatch_reminder(bot, period: str):
-    """Barcha foydalanuvchilarga berilgan period bo'yicha eslatma yuboradi"""
+    """Har bir foydalanuvchiga shaxsiy eslatma yuboradi"""
     now = datetime.datetime.now(TIMEZONE)
     today_str = now.strftime("%Y-%m-%d")
 
@@ -171,18 +422,28 @@ async def dispatch_reminder(bot, period: str):
 
     users = load_users()
     if not users:
-        logger.warning(f"Eslatma ({period}) yuborilmadi: foydalanuvchilar ro'yxati bo'sh! DEFAULT_USER_IDS ni sozlang.")
+        logger.warning(f"Eslatma ({period}) yuborilmadi: foydalanuvchilar ro'yxati bo'sh!")
         return
 
-    # Qayta yuborilishini oldini olish uchun oldindan belgilaymiz
     mark_sent(today_str, period)
-
-    text = REMINDER_MESSAGES.get(period, "⏰ Odatlaringizni belgilash vaqti keldi!")
+    title = REMINDER_TITLES.get(period, "⏰ *Eslatma!*")
+    body = REMINDER_BODIES.get(period, "Odatlaringizni belgilash vaqti keldi!")
     keyboard = get_webapp_keyboard()
 
     sent_count = 0
     for user_id in list(users):
         try:
+            habits = get_user_habits(user_id)
+            status_line = ""
+            if habits:
+                done_today = sum(1 for h in habits if (h.get("records") or {}).get(today_str))
+                left = len(habits) - done_today
+                if left == 0:
+                    status_line = f"\n\n🎉 *Ajoyib!* Bugungi barcha *{len(habits)}* ta odat bajarildi!"
+                else:
+                    status_line = f"\n\n📌 Bugun *{done_today}/{len(habits)}* bajarildi — yana *{left}* ta odat qoldi!"
+
+            text = f"{title}\n\n{body}{status_line}"
             await bot.send_message(
                 chat_id=user_id,
                 text=text,
@@ -197,9 +458,7 @@ async def dispatch_reminder(bot, period: str):
 
 
 async def send_daily_reminder(context: ContextTypes.DEFAULT_TYPE):
-    """Belgilangan vaqtlarda barcha foydalanuvchilarga eslatma yuboradi"""
-    period = context.job.data
-    await dispatch_reminder(context.bot, period)
+    await dispatch_reminder(context.bot, context.job.data)
 
 
 async def check_missed_reminders(context: ContextTypes.DEFAULT_TYPE):
@@ -213,23 +472,46 @@ async def check_missed_reminders(context: ContextTypes.DEFAULT_TYPE):
             continue
         slot_dt = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
         diff_minutes = (now - slot_dt).total_seconds() / 60.0
-        # Agar eslatma vaqti o'tganiga 0..90 daqiqa bo'lgan bo'lsa, darhol yuboramiz
         if 0 <= diff_minutes <= 90:
-            logger.info(f"O'tkazib yuborilgan '{period}' eslatmasi topildi ({diff_minutes:.1f} daq kechikish), yuborilmoqda...")
+            logger.info(f"O'tkazib yuborilgan '{period}' eslatmasi ({diff_minutes:.1f} daq kechikish), yuborilmoqda...")
             await dispatch_reminder(context.bot, period)
 
 
-# Render Web Service uxlab qolmasligi uchun oddiy HTTP server
+async def daily_maintenance_job(context: ContextTypes.DEFAULT_TYPE):
+    """Har kuni 09:05 da: (1) oyning 1-kuni bo'lsa oylik hisobot, (2) baza 450MB+ bo'lsa ogohlantirish"""
+    now = datetime.datetime.now(TIMEZONE)
+    users = load_users()
+
+    # 1. Oyning 1-kuni o'tgan oy uchun avtomatik rasm hisobot
+    if now.day == 1 and users:
+        prev_month_last_day = now.replace(day=1) - datetime.timedelta(days=1)
+        for uid in list(users):
+            await send_monthly_report_to_user(
+                context.bot,
+                uid,
+                prev_month_last_day.year,
+                prev_month_last_day.month,
+                extra_note="🗓 *Yangi oy muborak! Mana o'tgan oydagi natijalaringiz:*\n\n",
+            )
+
+    # 2. Supabase 500MB limitini tekshirish
+    db_mb = get_db_size_mb()
+    if db_mb is not None and db_mb >= DB_WARN_MB and users:
+        warn_note = (
+            f"⚠️ *DIQQAT: Baza xotirasi to'lib qolmoqda!*\n"
+            f"Hozirgi hajm: *{db_mb} MB / {int(DB_LIMIT_MB)} MB*.\n\n"
+        )
+        for uid in list(users):
+            await send_monthly_report_to_user(context.bot, uid, now.year, now.month, extra_note=warn_note)
+
+
 class HealthCheckHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200)
         self.send_header("Content-type", "text/plain; charset=utf-8")
         self.end_headers()
         now_str = datetime.datetime.now(TIMEZONE).strftime("%Y-%m-%d %H:%M:%S")
-        users_count = len(load_users())
-        self.wfile.write(
-            f"Habit Tracker Bot faol ishlamoqda! Vaqt: {now_str} | Users: {users_count}".encode("utf-8")
-        )
+        self.wfile.write(f"Habit Tracker Bot faol ishlamoqda! Vaqt: {now_str}".encode("utf-8"))
 
     def log_message(self, format, *args):
         pass
@@ -244,17 +526,16 @@ def run_health_server():
 
 if __name__ == '__main__':
     if TOKEN == "YOUR_TELEGRAM_BOT_TOKEN_HERE" or not TOKEN:
-        logger.error("BOT_TOKEN topilmadi! Render Environment Variables ga BOT_TOKEN qo'shing.")
+        logger.error("BOT_TOKEN topilmadi!")
 
-    # Render uchun fon rejimida mini web-serverni ishga tushirish
     threading.Thread(target=run_health_server, daemon=True).start()
 
-    # Bot ilovasini yaratish
     app = ApplicationBuilder().token(TOKEN).build()
     app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("report", report_cmd))
+    app.add_handler(CommandHandler("status", status_cmd))
     app.add_handler(CommandHandler("test", test_reminder_cmd))
 
-    # Har kunlik avtomatik eslatmalarni sozlash (Toshkent vaqti bilan)
     job_queue = app.job_queue
     job_kwargs = {"misfire_grace_time": 600, "coalesce": True}
 
@@ -267,7 +548,13 @@ if __name__ == '__main__':
             job_kwargs=job_kwargs,
         )
 
-    # Har 3 daqiqada o'tkazib yuborilgan eslatmalarni tekshirish
+    job_queue.run_daily(
+        daily_maintenance_job,
+        time=datetime.time(hour=9, minute=5, tzinfo=TIMEZONE),
+        name="daily_maintenance",
+        job_kwargs=job_kwargs,
+    )
+
     job_queue.run_repeating(
         check_missed_reminders,
         interval=180,
@@ -275,5 +562,5 @@ if __name__ == '__main__':
         name="missed_reminders_check",
     )
 
-    logger.info(f"Telegram Bot ishga tushdi! Yuklangan foydalanuvchilar: {len(load_users())}")
+    logger.info(f"Telegram Bot + Supabase ishga tushdi! Foydalanuvchilar: {len(load_users())}")
     app.run_polling(drop_pending_updates=True)
