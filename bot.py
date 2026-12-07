@@ -563,4 +563,4 @@ if __name__ == '__main__':
     )
 
     logger.info(f"Telegram Bot + Supabase ishga tushdi! Foydalanuvchilar: {len(load_users())}")
-    app.run_polling(drop_pending_updates=True)
+    app.run_polling(drop_pending_updates=False)
