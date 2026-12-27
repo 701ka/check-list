@@ -1,8 +1,12 @@
 import os
 import io
 import sys
+import hmac
 import json
+import time
+import signal
 import asyncio
+import hashlib
 import calendar
 import logging
 import datetime
@@ -10,9 +14,9 @@ import threading
 import urllib.request
 import urllib.error
 import urllib.parse
-from http.server import HTTPServer, BaseHTTPRequestHandler
+from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from zoneinfo import ZoneInfo
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, WebAppInfo
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, WebAppInfo, MenuButtonWebApp
 from telegram.error import Forbidden
 from telegram.ext import ApplicationBuilder, CommandHandler, ContextTypes
 from telegram.helpers import escape_markdown
@@ -37,6 +41,9 @@ WEBAPP_URL = os.environ.get("WEBAPP_URL", "https://your-username.vercel.app/")
 # Supabase sozlamalari
 SUPABASE_URL = os.environ.get("SUPABASE_URL", "https://upyedruydpvsweoxzihm.supabase.co").rstrip("/")
 SUPABASE_KEY = os.environ.get("SUPABASE_KEY", "sb_publishable_VdhMNljkwKlij1T1GJbRHA_g2hYLv_c")
+# Server uchun maxfiy kalit (service_role / sb_secret_...). Faqat Render env'da saqlanadi, hech qachon frontendga bermang.
+# Sozlansa — bot va API RLS'ni chetlab o'tadi, shunda jadvallarni anon kirishdan yopish mumkin bo'ladi.
+SUPABASE_SERVICE_KEY = os.environ.get("SUPABASE_SERVICE_KEY", "").strip()
 DB_LIMIT_MB = 500.0
 DB_WARN_MB = 450.0
 
@@ -44,7 +51,22 @@ DB_WARN_MB = 450.0
 DEFAULT_USER_IDS_RAW = os.environ.get("DEFAULT_USER_IDS", "")
 
 # Admin ID lar (vergul bilan): /status va baza ogohlantirishlari faqat ularga
-ADMIN_IDS_RAW = os.environ.get("ADMIN_IDS", "")
+ADMIN_IDS_RAW = os.environ.get("ADMIN_IDS", "1866463815")
+
+# Botning tashqi manzili (Render avtomatik RENDER_EXTERNAL_URL beradi). WebApp API va webhook uchun.
+PUBLIC_URL = (os.environ.get("PUBLIC_URL") or os.environ.get("RENDER_EXTERNAL_URL") or "").strip().rstrip("/")
+
+# Webhook rejimi (ixtiyoriy): USE_WEBHOOK=1 bo'lsa Telegram xabarlarni o'zi yuboradi va uxlab qolgan Render'ni uyg'otadi
+USE_WEBHOOK = os.environ.get("USE_WEBHOOK", "").strip().lower() in ("1", "true", "yes", "on")
+WEBHOOK_PATH = "/telegram/webhook"
+WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET") or hashlib.sha256(f"webhook:{TOKEN}".encode()).hexdigest()[:48]
+
+# WebApp initData qancha vaqt amal qiladi (ilova uzoq ochiq tursa ham saqlash ishlashi uchun 7 kun)
+INIT_DATA_MAX_AGE_SEC = 7 * 24 * 3600
+API_MAX_BODY_BYTES = 2 * 1024 * 1024
+
+# Yuborilgan eslatmalar jurnali Supabase'da shu qatorda saqlanadi (Render qayta ishga tushsa ham yo'qolmaydi)
+BOT_STATE_ROW = "sys_bot_state"
 
 # Telegram cheklovi ~30 xabar/soniya — ommaviy yuborishda pauza
 BROADCAST_DELAY_SEC = 0.05
@@ -91,15 +113,16 @@ _sent_cache: dict[str, set[str]] = {}
 
 def supabase_request(method: str, path: str, payload=None, extra_headers=None):
     """Supabase REST API ga HTTP so'rov yuboradi"""
-    if not SUPABASE_URL or not SUPABASE_KEY:
+    key = SUPABASE_SERVICE_KEY or SUPABASE_KEY
+    if not SUPABASE_URL or not key:
         return None
     url = f"{SUPABASE_URL}{path}"
     headers = {
-        "apikey": SUPABASE_KEY,
+        "apikey": key,
         "Content-Type": "application/json",
     }
-    if SUPABASE_KEY.startswith("eyJ"):
-        headers["Authorization"] = f"Bearer {SUPABASE_KEY}"
+    if key.startswith("eyJ"):
+        headers["Authorization"] = f"Bearer {key}"
     if extra_headers:
         headers.update(extra_headers)
 
@@ -238,7 +261,11 @@ def get_db_size_mb() -> float | None:
     return None
 
 
+_sent_remote_checked: set[str] = set()
+
+
 def load_sent_for_date(date_str: str) -> set[str]:
+    """Kesh/fayldan o'qiydi (tarmoqsiz, tez). Supabase'dagi nusxa ensure_sent_loaded() orqali qo'shiladi."""
     if date_str in _sent_cache:
         return _sent_cache[date_str]
     if os.path.exists(SENT_LOG_FILE):
@@ -254,6 +281,44 @@ def load_sent_for_date(date_str: str) -> set[str]:
     return _sent_cache[date_str]
 
 
+def fetch_remote_sent(date_str: str) -> set[str]:
+    rows = supabase_request("GET", f"/rest/v1/habit_progress?user_id=eq.{BOT_STATE_ROW}&select=theme")
+    if isinstance(rows, list) and rows:
+        sent = (rows[0].get("theme") or {}).get("sent") or {}
+        if isinstance(sent, dict) and sent.get("date") == date_str and isinstance(sent.get("periods"), list):
+            return set(str(p) for p in sent["periods"])
+    return set()
+
+
+_sent_save_lock = threading.Lock()
+
+
+def save_remote_sent(date_str: str):
+    # Lock bilan ketma-ket yozamiz va har doim eng so'nggi holatni yuboramiz (eski yozuv yangisini bosmasin)
+    with _sent_save_lock:
+        periods = set(load_sent_for_date(date_str))
+        supabase_request(
+        "POST",
+        "/rest/v1/habit_progress?on_conflict=user_id",
+            payload={
+                "user_id": BOT_STATE_ROW,
+                "habits": [],
+                "theme": {"sent": {"date": date_str, "periods": sorted(periods)}},
+                "updated_at": int(time.time() * 1000),
+            },
+            extra_headers={"Prefer": "resolution=merge-duplicates"},
+        )
+
+
+async def ensure_sent_loaded(date_str: str):
+    """Kunning birinchi tekshiruvida Supabase'dagi jurnalni qo'shib oladi (konteyner qayta ishga tushganda dublikat bo'lmasin)"""
+    if date_str in _sent_remote_checked:
+        return
+    remote = await asyncio.to_thread(fetch_remote_sent, date_str)
+    _sent_remote_checked.add(date_str)
+    load_sent_for_date(date_str).update(remote)
+
+
 def mark_sent(date_str: str, period: str):
     sent = load_sent_for_date(date_str)
     sent.add(period)
@@ -263,10 +328,13 @@ def mark_sent(date_str: str, period: str):
             json.dump({date_str: list(sent)}, f)
     except Exception:
         pass
+    # Supabase'ga fonda yozamiz (event loop'ni to'xtatmaslik uchun)
+    threading.Thread(target=save_remote_sent, args=(date_str,), daemon=True).start()
 
 
 def unmark_sent(date_str: str, period: str):
     load_sent_for_date(date_str).discard(period)
+    threading.Thread(target=save_remote_sent, args=(date_str,), daemon=True).start()
 
 
 def days_counted(year: int, month: int) -> int:
@@ -277,9 +345,19 @@ def days_counted(year: int, month: int) -> int:
     return calendar.monthrange(year, month)[1]
 
 
+def build_webapp_url() -> str:
+    """WebApp URL'iga bot server manzilini (?api=...) qo'shadi — webapp xavfsiz API orqali saqlashi uchun"""
+    if not PUBLIC_URL:
+        return WEBAPP_URL
+    parts = urllib.parse.urlsplit(WEBAPP_URL)
+    query = dict(urllib.parse.parse_qsl(parts.query))
+    query["api"] = PUBLIC_URL
+    return urllib.parse.urlunsplit(parts._replace(query=urllib.parse.urlencode(query)))
+
+
 def get_webapp_keyboard():
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton("📊 Habit Tracker-ni ochish", web_app=WebAppInfo(url=WEBAPP_URL))]
+        [InlineKeyboardButton("📊 Habit Tracker-ni ochish", web_app=WebAppInfo(url=build_webapp_url()))]
     ])
 
 
@@ -465,7 +543,10 @@ async def status_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"⚙️ *Bot va Baza Holati*\n\n"
         f"💾 Baza hajmi: {db_text}\n"
         f"👥 Foydalanuvchilar: *{users_count}*\n"
-        f"🕒 Toshkent vaqti: *{now_str}*",
+        f"🕒 Toshkent vaqti: *{now_str}*\n\n"
+        f"🔐 Service key: *{'bor' if SUPABASE_SERVICE_KEY else 'yoq'}*\n"
+        f"🌐 WebApp API: *{'yoqilgan' if PUBLIC_URL else 'yoq (PUBLIC_URL topilmadi)'}*\n"
+        f"📡 Rejim: *{'webhook' if (USE_WEBHOOK and PUBLIC_URL) else 'polling'}*",
         parse_mode="Markdown",
     )
 
@@ -492,6 +573,7 @@ async def dispatch_reminder(bot, period: str):
     now = datetime.datetime.now(TIMEZONE)
     today_str = now.strftime("%Y-%m-%d")
 
+    await ensure_sent_loaded(today_str)
     if period in load_sent_for_date(today_str):
         return
     # Birinchi await'dan OLDIN belgilaymiz — rejali job va catch-up job bir vaqtda ishlasa ham dublikat bo'lmaydi
@@ -552,6 +634,7 @@ async def check_missed_reminders(context: ContextTypes.DEFAULT_TYPE):
     """Render uxlab qolib o'tkazib yuborilgan eslatmalarni 90 daqiqalik oynada tutib yuboradi"""
     now = datetime.datetime.now(TIMEZONE)
     today_str = now.strftime("%Y-%m-%d")
+    await ensure_sent_loaded(today_str)
     sent_today = load_sent_for_date(today_str)
 
     for period, hour, minute in REMINDER_SLOTS + [MAINTENANCE_SLOT]:
@@ -571,6 +654,7 @@ async def run_daily_maintenance(bot):
     """(1) oyning 1-kuni bo'lsa oylik hisobot, (2) baza 450MB+ bo'lsa adminlarga ogohlantirish"""
     now = datetime.datetime.now(TIMEZONE)
     today_str = now.strftime("%Y-%m-%d")
+    await ensure_sent_loaded(today_str)
     if MAINTENANCE_SLOT[0] in load_sent_for_date(today_str):
         return
     mark_sent(today_str, MAINTENANCE_SLOT[0])
@@ -611,39 +695,176 @@ async def daily_maintenance_job(context: ContextTypes.DEFAULT_TYPE):
     await run_daily_maintenance(context.bot)
 
 
-class HealthCheckHandler(BaseHTTPRequestHandler):
-    def _write_headers(self):
-        self.send_response(200)
-        self.send_header("Content-type", "text/plain; charset=utf-8")
+# ---------------------------------------------------------------------------
+# WebApp API: Telegram initData imzosi tekshiriladi → foydalanuvchi faqat O'Z ma'lumotini o'qiy/yoza oladi
+# ---------------------------------------------------------------------------
+
+def validate_init_data(init_data: str) -> dict | None:
+    """Telegram WebApp initData'ni bot tokeni bilan tekshiradi. To'g'ri bo'lsa user dict, aks holda None.
+    https://core.telegram.org/bots/webapps#validating-data-received-via-the-mini-app"""
+    if not init_data or not TOKEN:
+        return None
+    try:
+        pairs = urllib.parse.parse_qsl(init_data, keep_blank_values=True)
+    except Exception:
+        return None
+    data = dict(pairs)
+    received_hash = data.pop("hash", None)
+    if not received_hash:
+        return None
+    check_string = "\n".join(f"{k}={v}" for k, v in sorted(data.items()))
+    secret = hmac.new(b"WebAppData", TOKEN.encode(), hashlib.sha256).digest()
+    calc_hash = hmac.new(secret, check_string.encode(), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(calc_hash, received_hash):
+        return None
+    try:
+        auth_date = int(data.get("auth_date", "0"))
+    except ValueError:
+        return None
+    if time.time() - auth_date > INIT_DATA_MAX_AGE_SEC:
+        return None
+    try:
+        user = json.loads(data.get("user", "{}"))
+    except Exception:
+        return None
+    if not isinstance(user, dict) or not str(user.get("id", "")).isdigit():
+        return None
+    return user
+
+
+def api_get_progress(tg_id: int):
+    q = urllib.parse.quote(f"tg_{tg_id}")
+    return supabase_request("GET", f"/rest/v1/habit_progress?user_id=eq.{q}&select=habits,theme,updated_at")
+
+
+def api_save_progress(tg_id: int, body: dict) -> bool:
+    habits = body.get("habits")
+    theme = body.get("theme")
+    updated_at = body.get("updated_at")
+    if not isinstance(habits, list):
+        return False
+    if theme is not None and not isinstance(theme, dict):
+        return False
+    if not isinstance(updated_at, (int, float)) or isinstance(updated_at, bool):
+        updated_at = int(time.time() * 1000)
+    res = supabase_request(
+        "POST",
+        "/rest/v1/habit_progress?on_conflict=user_id",
+        payload={"user_id": f"tg_{tg_id}", "habits": habits, "theme": theme, "updated_at": int(updated_at)},
+        extra_headers={"Prefer": "resolution=merge-duplicates"},
+    )
+    return res is not None
+
+
+_APP = None   # telegram Application (webhook uchun)
+_LOOP = None  # asosiy asyncio loop
+
+
+class BotHTTPHandler(BaseHTTPRequestHandler):
+    server_version = "HabitTracker/1.0"
+
+    # --- yordamchilar ---
+    def _cors(self):
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Telegram-Init-Data")
+        self.send_header("Access-Control-Max-Age", "86400")
+
+    def _send(self, code: int, body: bytes = b"", content_type: str = "text/plain; charset=utf-8", cors: bool = False):
+        self.send_response(code)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        if cors:
+            self._cors()
         self.end_headers()
+        if body and self.command != "HEAD":
+            self.wfile.write(body)
+
+    def _json(self, code: int, obj):
+        self._send(code, json.dumps(obj, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8", cors=True)
+
+    def _read_body(self) -> bytes | None:
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            return None
+        if length <= 0 or length > API_MAX_BODY_BYTES:
+            return None
+        return self.rfile.read(length)
+
+    def _path(self) -> str:
+        return urllib.parse.urlsplit(self.path).path.rstrip("/") or "/"
+
+    def _auth_user(self) -> dict | None:
+        return validate_init_data(self.headers.get("X-Telegram-Init-Data", ""))
+
+    # --- metodlar ---
+    def do_HEAD(self):
+        # UptimeRobot kabi monitorlar standart holatda HEAD yuboradi
+        self._send(200)
+
+    def do_OPTIONS(self):
+        self._send(204, cors=True)
 
     def do_GET(self):
-        self._write_headers()
+        path = self._path()
+        if path == "/api/progress":
+            user = self._auth_user()
+            if not user:
+                return self._json(401, {"error": "invalid init data"})
+            rows = api_get_progress(int(user["id"]))
+            if not isinstance(rows, list):
+                return self._json(502, {"error": "storage unavailable"})
+            return self._json(200, rows)
         now_str = datetime.datetime.now(TIMEZONE).strftime("%Y-%m-%d %H:%M:%S")
-        self.wfile.write(f"Habit Tracker Bot faol ishlamoqda! Vaqt: {now_str}".encode("utf-8"))
+        self._send(200, f"Habit Tracker Bot faol ishlamoqda! Vaqt: {now_str}".encode("utf-8"))
 
-    def do_HEAD(self):
-        # UptimeRobot kabi monitorlar standart holatda HEAD yuboradi — oldin 501 qaytarardi
-        self._write_headers()
+    def do_POST(self):
+        path = self._path()
+        if path == "/api/progress":
+            user = self._auth_user()
+            if not user:
+                return self._json(401, {"error": "invalid init data"})
+            raw = self._read_body()
+            try:
+                body = json.loads(raw.decode("utf-8")) if raw else None
+            except Exception:
+                body = None
+            if not isinstance(body, dict) or not isinstance(body.get("habits"), list):
+                return self._json(400, {"error": "bad body"})
+            if not api_save_progress(int(user["id"]), body):
+                return self._json(502, {"error": "save failed"})
+            return self._json(200, {"ok": True})
+
+        if path == WEBHOOK_PATH and USE_WEBHOOK:
+            if not hmac.compare_digest(self.headers.get("X-Telegram-Bot-Api-Secret-Token", ""), WEBHOOK_SECRET):
+                return self._send(403)
+            raw = self._read_body()
+            try:
+                data = json.loads(raw.decode("utf-8")) if raw else None
+            except Exception:
+                data = None
+            if not isinstance(data, dict) or _APP is None or _LOOP is None:
+                return self._send(400)
+            update = Update.de_json(data, _APP.bot)
+            asyncio.run_coroutine_threadsafe(_APP.update_queue.put(update), _LOOP)
+            return self._send(200)
+
+        self._send(404)
 
     def log_message(self, format, *args):
         pass
 
 
-def run_health_server():
+def run_http_server():
     port = int(os.environ.get("PORT", 10000))
-    server = HTTPServer(("0.0.0.0", port), HealthCheckHandler)
-    logger.info(f"Health-check server {port}-portda ishga tushdi...")
+    server = ThreadingHTTPServer(("0.0.0.0", port), BotHTTPHandler)
+    server.daemon_threads = True
+    logger.info(f"HTTP server (health + API{' + webhook' if USE_WEBHOOK else ''}) {port}-portda ishga tushdi...")
     server.serve_forever()
 
 
-if __name__ == '__main__':
-    if TOKEN == "YOUR_TELEGRAM_BOT_TOKEN_HERE" or not TOKEN:
-        logger.error("BOT_TOKEN topilmadi!")
-        sys.exit(1)
-
-    threading.Thread(target=run_health_server, daemon=True).start()
-
+def build_application():
     app = ApplicationBuilder().token(TOKEN).build()
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("report", report_cmd))
@@ -664,7 +885,7 @@ if __name__ == '__main__':
 
     job_queue.run_daily(
         daily_maintenance_job,
-        time=datetime.time(hour=9, minute=5, tzinfo=TIMEZONE),
+        time=datetime.time(hour=MAINTENANCE_SLOT[1], minute=MAINTENANCE_SLOT[2], tzinfo=TIMEZONE),
         name="daily_maintenance",
         job_kwargs=job_kwargs,
     )
@@ -675,6 +896,71 @@ if __name__ == '__main__':
         first=10,
         name="missed_reminders_check",
     )
+    return app
 
-    logger.info(f"Telegram Bot + Supabase ishga tushdi! Foydalanuvchilar: {len(load_users())}")
-    app.run_polling(drop_pending_updates=False)
+
+async def main():
+    global _APP, _LOOP
+    # Port darhol ochilishi kerak (Render health-check), shuning uchun HTTP server birinchi
+    threading.Thread(target=run_http_server, daemon=True).start()
+
+    app = build_application()
+    _APP = app
+    _LOOP = asyncio.get_running_loop()
+
+    stop_event = asyncio.Event()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            _LOOP.add_signal_handler(sig, stop_event.set)
+        except (NotImplementedError, RuntimeError, ValueError):
+            pass  # Windows
+
+    async with app:
+        await app.start()
+
+        if PUBLIC_URL:
+            # Menyu tugmasi ham API manzili bilan ochilsin (ma'lumot xavfsiz API orqali saqlanadi)
+            try:
+                await app.bot.set_chat_menu_button(
+                    menu_button=MenuButtonWebApp(text="📊 Habit Tracker", web_app=WebAppInfo(url=build_webapp_url()))
+                )
+            except Exception as e:
+                logger.warning(f"Menyu tugmasini sozlab bo'lmadi: {e}")
+
+        if USE_WEBHOOK and PUBLIC_URL:
+            await app.bot.set_webhook(
+                url=f"{PUBLIC_URL}{WEBHOOK_PATH}",
+                secret_token=WEBHOOK_SECRET,
+                allowed_updates=Update.ALL_TYPES,
+                drop_pending_updates=False,
+            )
+            mode = "webhook"
+        else:
+            if USE_WEBHOOK:
+                logger.warning("USE_WEBHOOK yoqilgan, lekin PUBLIC_URL/RENDER_EXTERNAL_URL yo'q — polling ishlatiladi.")
+            # start_polling avval o'rnatilgan webhook'ni o'zi o'chiradi
+            await app.updater.start_polling(drop_pending_updates=False)
+            mode = "polling"
+
+        users_count = len(await asyncio.to_thread(load_users))
+        logger.info(
+            f"Telegram Bot + Supabase ishga tushdi! Rejim: {mode}. Foydalanuvchilar: {users_count}. "
+            f"Service key: {'bor' if SUPABASE_SERVICE_KEY else 'yoq'}. API: {PUBLIC_URL or 'yoq'}"
+        )
+
+        try:
+            await stop_event.wait()
+        finally:
+            if app.updater and app.updater.running:
+                await app.updater.stop()
+            await app.stop()
+
+
+if __name__ == '__main__':
+    if TOKEN == "YOUR_TELEGRAM_BOT_TOKEN_HERE" or not TOKEN:
+        logger.error("BOT_TOKEN topilmadi!")
+        sys.exit(1)
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        pass
