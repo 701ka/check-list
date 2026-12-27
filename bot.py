@@ -1,6 +1,8 @@
 import os
 import io
+import sys
 import json
+import asyncio
 import calendar
 import logging
 import datetime
@@ -11,7 +13,9 @@ import urllib.parse
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from zoneinfo import ZoneInfo
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, WebAppInfo
+from telegram.error import Forbidden
 from telegram.ext import ApplicationBuilder, CommandHandler, ContextTypes
+from telegram.helpers import escape_markdown
 
 try:
     from PIL import Image, ImageDraw, ImageFont
@@ -38,6 +42,12 @@ DB_WARN_MB = 450.0
 
 #ixtiyoriy: zaxira ID lar
 DEFAULT_USER_IDS_RAW = os.environ.get("DEFAULT_USER_IDS", "")
+
+# Admin ID lar (vergul bilan): /status va baza ogohlantirishlari faqat ularga
+ADMIN_IDS_RAW = os.environ.get("ADMIN_IDS", "")
+
+# Telegram cheklovi ~30 xabar/soniya — ommaviy yuborishda pauza
+BROADCAST_DELAY_SEC = 0.05
 
 # Toshkent vaqt mintaqasi (UTC+5)
 TIMEZONE = ZoneInfo("Asia/Tashkent")
@@ -107,13 +117,30 @@ def supabase_request(method: str, path: str, payload=None, extra_headers=None):
     return None
 
 
-def parse_default_users() -> set[int]:
+def parse_id_list(raw: str) -> set[int]:
     ids = set()
-    for part in DEFAULT_USER_IDS_RAW.replace(";", ",").split(","):
+    for part in raw.replace(";", ",").split(","):
         part = part.strip()
         if part.isdigit():
             ids.add(int(part))
     return ids
+
+
+def parse_default_users() -> set[int]:
+    return parse_id_list(DEFAULT_USER_IDS_RAW)
+
+
+ADMIN_IDS = parse_id_list(ADMIN_IDS_RAW)
+
+
+def is_admin(user_id: int) -> bool:
+    # ADMIN_IDS sozlanmagan bo'lsa — eski xatti-harakat (hamma uchun ochiq)
+    return not ADMIN_IDS or int(user_id) in ADMIN_IDS
+
+
+def md(text) -> str:
+    """Foydalanuvchi matnini Markdown (v1) uchun xavfsiz qiladi"""
+    return escape_markdown(str(text or ""), version=1)
 
 
 def load_users() -> set[int]:
@@ -176,6 +203,33 @@ def get_user_habits(user_id: int) -> list:
     return []
 
 
+def get_all_habits() -> dict[int, list] | None:
+    """Barcha Telegram foydalanuvchilarining odatlarini BITTA so'rovda oladi.
+    Natija: {telegram_id: habits}. Xato bo'lsa None."""
+    rows = supabase_request("GET", "/rest/v1/habit_progress?user_id=like.tg_*&select=user_id,habits")
+    if not isinstance(rows, list):
+        return None
+    result = {}
+    for r in rows:
+        uid = str(r.get("user_id", ""))[3:]
+        if uid.isdigit() and isinstance(r.get("habits"), list):
+            result[int(uid)] = r["habits"]
+    return result
+
+
+def remove_user(user_id: int):
+    """Botni bloklagan foydalanuvchini ro'yxatdan o'chiradi"""
+    supabase_request("DELETE", f"/rest/v1/bot_users?user_id=eq.{int(user_id)}")
+    if os.path.exists(USERS_FILE):
+        try:
+            with open(USERS_FILE, "r", encoding="utf-8") as f:
+                users = [int(x) for x in json.load(f) if int(x) != int(user_id)]
+            with open(USERS_FILE, "w", encoding="utf-8") as f:
+                json.dump(users, f)
+        except Exception as e:
+            logger.error(f"users.json yangilashda xatolik: {e}")
+
+
 def get_db_size_mb() -> float | None:
     """Supabase bazasi hajmini MB da oladi"""
     res = supabase_request("POST", "/rest/v1/rpc/get_db_size_mb", payload={})
@@ -211,6 +265,18 @@ def mark_sent(date_str: str, period: str):
         pass
 
 
+def unmark_sent(date_str: str, period: str):
+    load_sent_for_date(date_str).discard(period)
+
+
+def days_counted(year: int, month: int) -> int:
+    """Foiz hisoblash uchun kunlar soni: joriy oyda — bugungacha, o'tgan oylarda — butun oy"""
+    now = datetime.datetime.now(TIMEZONE)
+    if (year, month) == (now.year, now.month):
+        return now.day
+    return calendar.monthrange(year, month)[1]
+
+
 def get_webapp_keyboard():
     return InlineKeyboardMarkup([
         [InlineKeyboardButton("📊 Habit Tracker-ni ochish", web_app=WebAppInfo(url=WEBAPP_URL))]
@@ -222,7 +288,7 @@ def generate_monthly_report_image(habits: list, year: int, month: int) -> io.Byt
     if not HAS_PIL:
         return None
 
-    days_in_month = calendar.monthrange(year, month)[1]
+    days_in_month = days_counted(year, month)
     month_prefix = f"{year}-{month:02d}-"
     width = 820
     row_h = 54
@@ -308,9 +374,10 @@ def generate_monthly_report_image(habits: list, year: int, month: int) -> io.Byt
     return buf
 
 
-async def send_monthly_report_to_user(bot, user_id: int, year: int, month: int, extra_note: str = ""):
-    habits = get_user_habits(user_id)
-    days_in_month = calendar.monthrange(year, month)[1]
+async def send_monthly_report_to_user(bot, user_id: int, year: int, month: int, extra_note: str = "", habits: list | None = None):
+    if habits is None:
+        habits = await asyncio.to_thread(get_user_habits, user_id)
+    days_in_month = days_counted(year, month)
     month_prefix = f"{year}-{month:02d}-"
 
     total_possible = len(habits) * days_in_month
@@ -327,7 +394,7 @@ async def send_monthly_report_to_user(bot, user_id: int, year: int, month: int, 
         f"📋 Faol odatlar soni: *{len(habits)}*"
     )
 
-    img_buf = generate_monthly_report_image(habits, year, month)
+    img_buf = await asyncio.to_thread(generate_monthly_report_image, habits, year, month)
     try:
         if img_buf:
             await bot.send_photo(
@@ -344,6 +411,9 @@ async def send_monthly_report_to_user(bot, user_id: int, year: int, month: int, 
                 parse_mode="Markdown",
                 reply_markup=get_webapp_keyboard(),
             )
+    except Forbidden:
+        logger.info(f"Foydalanuvchi {user_id} botni bloklagan — ro'yxatdan o'chirildi.")
+        await asyncio.to_thread(remove_user, user_id)
     except Exception as e:
         logger.error(f"Hisobot yuborishda xato ({user_id}): {e}")
 
@@ -351,11 +421,12 @@ async def send_monthly_report_to_user(bot, user_id: int, year: int, month: int, 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Start buyrug'i"""
     user = update.effective_user
-    save_user(user.id, user.first_name, user.username)
+    await asyncio.to_thread(save_user, user.id, user.first_name, user.username)
     logger.info(f"/start bosildi: user_id={user.id}, username=@{user.username}")
 
+    # Ism ichidagi _ * ` [ belgilar Markdown'ni buzib, xabar umuman yuborilmasdi
     welcome_text = (
-        f"Assalomu alaykum, *{user.first_name}*! 👋\n\n"
+        f"Assalomu alaykum, *{md(user.first_name)}*! 👋\n\n"
         "🎯 *Habit Tracker Pro* ilovasiga xush kelibsiz!\n\n"
         "✅ Barcha odatlaringiz va natijalaringiz doimiy bulutli bazada (Supabase) xavfsiz saqlanadi.\n"
         "⏰ Har kuni *09:00*, *15:00* va *21:00* da shaxsiy eslatmalar yuboraman.\n"
@@ -373,17 +444,20 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def report_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Oylik rasmli progress hisobotini yuboradi"""
     user = update.effective_user
-    save_user(user.id, user.first_name, user.username)
+    await asyncio.to_thread(save_user, user.id, user.first_name, user.username)
     now = datetime.datetime.now(TIMEZONE)
     await send_monthly_report_to_user(context.bot, user.id, now.year, now.month)
 
 
 async def status_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Baza hajmi va bot holatini ko'rsatadi"""
+    """Baza hajmi va bot holatini ko'rsatadi (ADMIN_IDS sozlangan bo'lsa — faqat adminlarga)"""
     user = update.effective_user
-    save_user(user.id, user.first_name, user.username)
-    db_mb = get_db_size_mb()
-    users_count = len(load_users())
+    await asyncio.to_thread(save_user, user.id, user.first_name, user.username)
+    if not is_admin(user.id):
+        await update.message.reply_text("⛔ Bu buyruq faqat administratorlar uchun.")
+        return
+    db_mb = await asyncio.to_thread(get_db_size_mb)
+    users_count = len(await asyncio.to_thread(load_users))
     now_str = datetime.datetime.now(TIMEZONE).strftime("%Y-%m-%d %H:%M")
     db_text = f"*{db_mb} MB* / {int(DB_LIMIT_MB)} MB" if db_mb is not None else "tekshirib bo'lmadi"
 
@@ -399,14 +473,15 @@ async def status_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def test_reminder_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Sinov eslatmasi"""
     user = update.effective_user
-    save_user(user.id, user.first_name, user.username)
-    habits = get_user_habits(user.id)
-    today_key = datetime.datetime.now(TIMEZONE).strftime("%Y-%m-%d")
+    await asyncio.to_thread(save_user, user.id, user.first_name, user.username)
+    habits = await asyncio.to_thread(get_user_habits, user.id)
+    now = datetime.datetime.now(TIMEZONE)
+    today_key = now.strftime("%Y-%m-%d")
     done_today = sum(1 for h in habits if (h.get("records") or {}).get(today_key))
     await update.message.reply_text(
         f"🔔 *Sinov eslatmasi!*\n\n"
         f"Bugungi progress: *{done_today} / {len(habits)}* odat bajarildi.\n"
-        f"Vaqt: *{datetime.datetime.now(TIMEZONE).strftime('%Y-%m-%d %H:%M')}*",
+        f"Vaqt: *{now.strftime('%Y-%m-%d %H:%M')}*",
         parse_mode="Markdown",
         reply_markup=get_webapp_keyboard()
     )
@@ -419,13 +494,18 @@ async def dispatch_reminder(bot, period: str):
 
     if period in load_sent_for_date(today_str):
         return
+    # Birinchi await'dan OLDIN belgilaymiz — rejali job va catch-up job bir vaqtda ishlasa ham dublikat bo'lmaydi
+    mark_sent(today_str, period)
 
-    users = load_users()
+    users = await asyncio.to_thread(load_users)
     if not users:
+        unmark_sent(today_str, period)
         logger.warning(f"Eslatma ({period}) yuborilmadi: foydalanuvchilar ro'yxati bo'sh!")
         return
 
-    mark_sent(today_str, period)
+    # Har bir foydalanuvchi uchun alohida so'rov o'rniga — bitta so'rov
+    all_habits = await asyncio.to_thread(get_all_habits) or {}
+
     title = REMINDER_TITLES.get(period, "⏰ *Eslatma!*")
     body = REMINDER_BODIES.get(period, "Odatlaringizni belgilash vaqti keldi!")
     keyboard = get_webapp_keyboard()
@@ -433,7 +513,7 @@ async def dispatch_reminder(bot, period: str):
     sent_count = 0
     for user_id in list(users):
         try:
-            habits = get_user_habits(user_id)
+            habits = all_habits.get(user_id, [])
             status_line = ""
             if habits:
                 done_today = sum(1 for h in habits if (h.get("records") or {}).get(today_str))
@@ -451,8 +531,12 @@ async def dispatch_reminder(bot, period: str):
                 reply_markup=keyboard
             )
             sent_count += 1
+        except Forbidden:
+            logger.info(f"Foydalanuvchi {user_id} botni bloklagan — ro'yxatdan o'chirildi.")
+            await asyncio.to_thread(remove_user, user_id)
         except Exception as e:
             logger.error(f"Foydalanuvchiga ({user_id}) xabar yuborib bo'lmadi: {e}")
+        await asyncio.sleep(BROADCAST_DELAY_SEC)
 
     logger.info(f"Eslatma ({period}) {sent_count}/{len(users)} foydalanuvchiga yuborildi.")
 
@@ -461,57 +545,86 @@ async def send_daily_reminder(context: ContextTypes.DEFAULT_TYPE):
     await dispatch_reminder(context.bot, context.job.data)
 
 
+MAINTENANCE_SLOT = ("maintenance", 9, 5)
+
+
 async def check_missed_reminders(context: ContextTypes.DEFAULT_TYPE):
     """Render uxlab qolib o'tkazib yuborilgan eslatmalarni 90 daqiqalik oynada tutib yuboradi"""
     now = datetime.datetime.now(TIMEZONE)
     today_str = now.strftime("%Y-%m-%d")
     sent_today = load_sent_for_date(today_str)
 
-    for period, hour, minute in REMINDER_SLOTS:
+    for period, hour, minute in REMINDER_SLOTS + [MAINTENANCE_SLOT]:
         if period in sent_today:
             continue
         slot_dt = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
         diff_minutes = (now - slot_dt).total_seconds() / 60.0
         if 0 <= diff_minutes <= 90:
-            logger.info(f"O'tkazib yuborilgan '{period}' eslatmasi ({diff_minutes:.1f} daq kechikish), yuborilmoqda...")
-            await dispatch_reminder(context.bot, period)
+            logger.info(f"O'tkazib yuborilgan '{period}' ({diff_minutes:.1f} daq kechikish), bajarilmoqda...")
+            if period == MAINTENANCE_SLOT[0]:
+                await run_daily_maintenance(context.bot)
+            else:
+                await dispatch_reminder(context.bot, period)
 
 
-async def daily_maintenance_job(context: ContextTypes.DEFAULT_TYPE):
-    """Har kuni 09:05 da: (1) oyning 1-kuni bo'lsa oylik hisobot, (2) baza 450MB+ bo'lsa ogohlantirish"""
+async def run_daily_maintenance(bot):
+    """(1) oyning 1-kuni bo'lsa oylik hisobot, (2) baza 450MB+ bo'lsa adminlarga ogohlantirish"""
     now = datetime.datetime.now(TIMEZONE)
-    users = load_users()
+    today_str = now.strftime("%Y-%m-%d")
+    if MAINTENANCE_SLOT[0] in load_sent_for_date(today_str):
+        return
+    mark_sent(today_str, MAINTENANCE_SLOT[0])
 
     # 1. Oyning 1-kuni o'tgan oy uchun avtomatik rasm hisobot
-    if now.day == 1 and users:
+    if now.day == 1:
+        users = await asyncio.to_thread(load_users)
+        all_habits = await asyncio.to_thread(get_all_habits)
         prev_month_last_day = now.replace(day=1) - datetime.timedelta(days=1)
         for uid in list(users):
             await send_monthly_report_to_user(
-                context.bot,
+                bot,
                 uid,
                 prev_month_last_day.year,
                 prev_month_last_day.month,
                 extra_note="🗓 *Yangi oy muborak! Mana o'tgan oydagi natijalaringiz:*\n\n",
+                habits=all_habits.get(uid, []) if all_habits is not None else None,
             )
+            await asyncio.sleep(BROADCAST_DELAY_SEC)
 
-    # 2. Supabase 500MB limitini tekshirish
-    db_mb = get_db_size_mb()
-    if db_mb is not None and db_mb >= DB_WARN_MB and users:
-        warn_note = (
+    # 2. Supabase 500MB limitini tekshirish — faqat adminlarga (oldin HAMMA foydalanuvchiga har kuni yuborilardi)
+    db_mb = await asyncio.to_thread(get_db_size_mb)
+    if db_mb is not None and db_mb >= DB_WARN_MB:
+        warn_text = (
             f"⚠️ *DIQQAT: Baza xotirasi to'lib qolmoqda!*\n"
-            f"Hozirgi hajm: *{db_mb} MB / {int(DB_LIMIT_MB)} MB*.\n\n"
+            f"Hozirgi hajm: *{db_mb} MB / {int(DB_LIMIT_MB)} MB*."
         )
-        for uid in list(users):
-            await send_monthly_report_to_user(context.bot, uid, now.year, now.month, extra_note=warn_note)
+        if not ADMIN_IDS:
+            logger.warning(f"Baza hajmi {db_mb} MB — ADMIN_IDS sozlanmagan, ogohlantirish faqat logda.")
+        for uid in ADMIN_IDS:
+            try:
+                await bot.send_message(chat_id=uid, text=warn_text, parse_mode="Markdown")
+            except Exception as e:
+                logger.error(f"Adminga ({uid}) ogohlantirish yuborilmadi: {e}")
+
+
+async def daily_maintenance_job(context: ContextTypes.DEFAULT_TYPE):
+    await run_daily_maintenance(context.bot)
 
 
 class HealthCheckHandler(BaseHTTPRequestHandler):
-    def do_GET(self):
+    def _write_headers(self):
         self.send_response(200)
         self.send_header("Content-type", "text/plain; charset=utf-8")
         self.end_headers()
+
+    def do_GET(self):
+        self._write_headers()
         now_str = datetime.datetime.now(TIMEZONE).strftime("%Y-%m-%d %H:%M:%S")
         self.wfile.write(f"Habit Tracker Bot faol ishlamoqda! Vaqt: {now_str}".encode("utf-8"))
+
+    def do_HEAD(self):
+        # UptimeRobot kabi monitorlar standart holatda HEAD yuboradi — oldin 501 qaytarardi
+        self._write_headers()
 
     def log_message(self, format, *args):
         pass
@@ -527,6 +640,7 @@ def run_health_server():
 if __name__ == '__main__':
     if TOKEN == "YOUR_TELEGRAM_BOT_TOKEN_HERE" or not TOKEN:
         logger.error("BOT_TOKEN topilmadi!")
+        sys.exit(1)
 
     threading.Thread(target=run_health_server, daemon=True).start()
 

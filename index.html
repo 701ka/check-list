@@ -263,7 +263,7 @@
                     </div>
 
                     <!-- Dynamic Circular SVG Donut Chart -->
-                    <div class="relative w-16 h-16 sm:w-22 sm:h-22 flex items-center justify-center flex-shrink-0">
+                    <div class="relative w-16 h-16 sm:w-20 sm:h-20 flex items-center justify-center flex-shrink-0">
                         <svg class="w-full h-full transform -rotate-90" viewBox="0 0 36 36">
                             <path class="text-slate-200 dark:text-slate-700" stroke-width="3.8" stroke="currentColor" fill="none" d="M18 2.0845 a 15.9155 15.9155 0 0 1 0 31.831 a 15.9155 15.9155 0 0 1 0 -31.831"/>
                             <path id="donut-progress-path" class="text-brand-primary transition-all duration-300 ease-out" stroke-dasharray="0, 100" stroke-width="3.8" stroke-linecap="round" stroke="currentColor" fill="none" d="M18 2.0845 a 15.9155 15.9155 0 0 1 0 31.831 a 15.9155 15.9155 0 0 1 0 -31.831"/>
@@ -757,6 +757,13 @@
                 }, 300);
             }
 
+            // Hozirgi xotiradagi ma'lumot versiyasi. Namuna (seed) ma'lumot uchun -1 — har qanday bulut ma'lumoti ustun.
+            // Supabase va CloudStorage javoblari istalgan tartibda kelishi mumkin, shuning uchun har safar
+            // state.updatedAt bilan solishtiramiz (eskiroq javob yangirog'ini bosib ketmasin).
+            function currentLocalVersion(localFound) {
+                return (localFound || state.updatedAt > 0) ? state.updatedAt : -1;
+            }
+
             async function loadFromSupabase(localFound) {
                 const userId = getUserKey();
                 try {
@@ -778,9 +785,9 @@
                     if (state.hasLocalChange) return;
 
                     const dbUpdatedAt = typeof row.updated_at === 'number' ? row.updated_at : Number(row.updated_at) || 0;
-                    const localUpdatedAt = localFound ? state.updatedAt : -1;
+                    const localUpdatedAt = currentLocalVersion(localFound);
 
-                    if (dbUpdatedAt > localUpdatedAt && Array.isArray(row.habits) && row.habits.length > 0) {
+                    if (dbUpdatedAt > localUpdatedAt && Array.isArray(row.habits)) {
                         state.habits = row.habits;
                         state.updatedAt = dbUpdatedAt;
                         safeSave('habit_tracker_state', { habits: state.habits, updatedAt: state.updatedAt });
@@ -838,9 +845,9 @@
                 if (state.hasLocalChange) return;
 
                 const cloudUpdatedAt = typeof parsed.updatedAt === 'number' ? parsed.updatedAt : 0;
-                const localUpdatedAt = localFound ? state.updatedAt : -1;
+                const localUpdatedAt = currentLocalVersion(localFound);
 
-                if (cloudUpdatedAt > localUpdatedAt && parsed.habits.length > 0) {
+                if (cloudUpdatedAt > localUpdatedAt) {
                     state.habits = parsed.habits;
                     state.updatedAt = cloudUpdatedAt;
                     safeSave('habit_tracker_state', { habits: state.habits, updatedAt: state.updatedAt });
@@ -859,7 +866,8 @@
                     const saved = localStorage.getItem('habit_tracker_state');
                     if (saved) {
                         const parsed = JSON.parse(saved);
-                        if (parsed && Array.isArray(parsed.habits) && parsed.habits.length > 0) {
+                        // Bo'sh ro'yxat ham haqiqiy holat (foydalanuvchi hammasini o'chirgan) — qayta seed qilmaymiz
+                        if (parsed && Array.isArray(parsed.habits)) {
                             state.habits = parsed.habits;
                             state.updatedAt = typeof parsed.updatedAt === 'number' ? parsed.updatedAt : 0;
                             localFound = true;
@@ -962,6 +970,10 @@
                 }
             }
 
+            // Namuna ma'lumot faqat xotirada ko'rsatiladi (updatedAt = 0, saqlanmaydi).
+            // Oldin bu yerda saveState() chaqirilardi: yangi qurilmada namuna ma'lumot
+            // "yangiroq" deb belgilanib, Supabase/CloudStorage dagi haqiqiy progress ustiga yozilardi.
+            // Endi bulutdagi istalgan ma'lumot ustun turadi; namuna faqat foydalanuvchi o'zgartirsa saqlanadi.
             function seedInitialData() {
                 state.habits = [
                     { id: 'h1', name: 'Morning Workout & Stretch', color: 'emerald', records: {} },
@@ -969,7 +981,7 @@
                     { id: 'h3', name: 'Hydrate 2.5L Water Daily', color: 'cyan', records: {} },
                     { id: 'h4', name: 'Mindfulness Meditation', color: 'rose', records: {} }
                 ];
-                saveState();
+                state.updatedAt = 0;
             }
 
             // Theme Customization Handlers
@@ -1484,8 +1496,11 @@
                 const daysCount = getDaysInMonth(state.selectedYear, state.selectedMonth);
                 const totalHabits = state.habits.length;
                 const points = [];
+                const isCurrentMonth = (state.selectedYear === TODAY_YEAR && state.selectedMonth === TODAY_MONTH);
+                // Joriy oyda kelmagan kunlarni chizmaymiz (oldin ular 0% bo'lib, chiziq pastga tushib ketardi)
+                const lastDay = isCurrentMonth ? TODAY_DATE : daysCount;
 
-                for (let d = 1; d <= daysCount; d++) {
+                for (let d = 1; d <= lastDay; d++) {
                     const dateKey = formatDateKey(state.selectedYear, state.selectedMonth, d);
                     let doneCount = 0;
                     if (totalHabits > 0) {
@@ -1512,7 +1527,8 @@
                     }
                 });
 
-                const areaD = `${pathD} L ${width} ${height} L 0 ${height} Z`;
+                const lastX = (points.length - 1) * step;
+                const areaD = `${pathD} L ${lastX} ${height} L 0 ${height} Z`;
 
                 if (dom.svgTrendChart) {
                     dom.svgTrendChart.innerHTML = `
@@ -1668,19 +1684,31 @@
                     scheduleSupabaseSync(true);
                 }
             });
+            // Kun almashganini tekshirish (ilova ochiq turganda yarim tun o'tsa ham)
+            function checkDayRollover() {
+                const prevDate = TODAY_DATE;
+                const prevMonth = TODAY_MONTH;
+                const prevYear = TODAY_YEAR;
+                refreshTodayContext();
+                if (TODAY_DATE !== prevDate || TODAY_MONTH !== prevMonth || TODAY_YEAR !== prevYear) {
+                    // Foydalanuvchi o'sha paytda joriy oyni ko'rib turgan bo'lsa — yangi oyga o'tkazamiz
+                    if (state.selectedYear === prevYear && state.selectedMonth === prevMonth) {
+                        state.selectedYear = TODAY_YEAR;
+                        state.selectedMonth = TODAY_MONTH;
+                    }
+                    render();
+                }
+            }
+            setInterval(() => {
+                if (document.visibilityState === 'visible') checkDayRollover();
+            }, 60 * 1000);
+
             document.addEventListener('visibilitychange', () => {
                 if (document.visibilityState === 'hidden' && _supabasePending) {
                     scheduleSupabaseSync(true);
                 }
                 if (document.visibilityState === 'visible') {
-                    const prevDate = TODAY_DATE;
-                    const prevMonth = TODAY_MONTH;
-                    refreshTodayContext();
-                    if (TODAY_DATE !== prevDate || TODAY_MONTH !== prevMonth) {
-                        state.selectedYear = TODAY_YEAR;
-                        state.selectedMonth = TODAY_MONTH;
-                        render();
-                    }
+                    checkDayRollover();
                 }
             });
         </script>
