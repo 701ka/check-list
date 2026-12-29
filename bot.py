@@ -16,7 +16,7 @@ import urllib.error
 import urllib.parse
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from zoneinfo import ZoneInfo
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, WebAppInfo, MenuButtonWebApp
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, WebAppInfo, MenuButtonWebApp, BotCommand
 from telegram.error import Forbidden
 from telegram.ext import ApplicationBuilder, CommandHandler, ContextTypes
 from telegram.helpers import escape_markdown
@@ -43,7 +43,16 @@ SUPABASE_URL = os.environ.get("SUPABASE_URL", "https://upyedruydpvsweoxzihm.supa
 SUPABASE_KEY = os.environ.get("SUPABASE_KEY", "sb_publishable_VdhMNljkwKlij1T1GJbRHA_g2hYLv_c")
 # Server uchun maxfiy kalit (service_role / sb_secret_...). Faqat Render env'da saqlanadi, hech qachon frontendga bermang.
 # Sozlansa — bot va API RLS'ni chetlab o'tadi, shunda jadvallarni anon kirishdan yopish mumkin bo'ladi.
-SUPABASE_SERVICE_KEY = os.environ.get("SUPABASE_SERVICE_KEY", "").strip()
+def _clean_key(raw: str) -> str:
+    """Render'ga nusxalashda tez-tez qo'shilib qoladigan bo'sh joy, qo'shtirnoq va "Bearer " ni olib tashlaydi"""
+    key = (raw or "").strip().strip('"').strip("'").strip()
+    if key.lower().startswith("bearer "):
+        key = key[7:].strip()
+    return key
+
+
+SUPABASE_SERVICE_KEY = _clean_key(os.environ.get("SUPABASE_SERVICE_KEY", ""))
+SUPABASE_KEY = _clean_key(SUPABASE_KEY)
 DB_LIMIT_MB = 500.0
 DB_WARN_MB = 450.0
 
@@ -111,33 +120,92 @@ COLOR_HEX = {
 _sent_cache: dict[str, set[str]] = {}
 
 
-def supabase_request(method: str, path: str, payload=None, extra_headers=None):
-    """Supabase REST API ga HTTP so'rov yuboradi"""
-    key = SUPABASE_SERVICE_KEY or SUPABASE_KEY
-    if not SUPABASE_URL or not key:
-        return None
-    url = f"{SUPABASE_URL}{path}"
+# Oxirgi Supabase xatosi — /status da ko'rsatish uchun (kalitning o'zi hech qachon yozilmaydi)
+SUPABASE_LAST_ERROR = {"text": "", "at": ""}
+# Service key rad etilsa (401) — publishable kalitga qaytamiz, shunda bot ishlashda davom etadi
+_service_key_rejected = False
+
+
+def key_kind(key: str) -> str:
+    if not key:
+        return "yo'q"
+    if key.startswith("sb_secret_"):
+        return "sb_secret"
+    if key.startswith("sb_publishable_"):
+        return "sb_publishable (XATO: bu secret emas!)"
+    if key.startswith("eyJ"):
+        return "JWT (service_role yoki anon)"
+    return "noma'lum format"
+
+
+def _supabase_once(key: str, method: str, path: str, data, extra_headers):
     headers = {
         "apikey": key,
         "Content-Type": "application/json",
+        # Standart "Python-urllib" User-Agent'ini ba'zi himoya qatlamlari bloklaydi
+        "User-Agent": "habit-tracker-bot/1.0",
     }
     if key.startswith("eyJ"):
         headers["Authorization"] = f"Bearer {key}"
     if extra_headers:
         headers.update(extra_headers)
+    req = urllib.request.Request(f"{SUPABASE_URL}{path}", data=data, headers=headers, method=method)
+    with urllib.request.urlopen(req, timeout=10) as resp:
+        raw = resp.read().decode("utf-8")
+        return json.loads(raw) if raw else True
 
+
+def _remember_error(text: str):
+    SUPABASE_LAST_ERROR["text"] = text[:300]
+    SUPABASE_LAST_ERROR["at"] = datetime.datetime.now(TIMEZONE).strftime("%Y-%m-%d %H:%M")
+
+
+def supabase_request(method: str, path: str, payload=None, extra_headers=None):
+    """Supabase REST API ga HTTP so'rov yuboradi. Xato bo'lsa None."""
+    global _service_key_rejected
+    use_service = bool(SUPABASE_SERVICE_KEY) and not _service_key_rejected
+    key = SUPABASE_SERVICE_KEY if use_service else SUPABASE_KEY
+    if not SUPABASE_URL or not key:
+        return None
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
-    req = urllib.request.Request(url, data=data, headers=headers, method=method)
     try:
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            raw = resp.read().decode("utf-8")
-            return json.loads(raw) if raw else True
+        return _supabase_once(key, method, path, data, extra_headers)
     except urllib.error.HTTPError as e:
         err_body = e.read().decode("utf-8", errors="ignore")
         logger.warning(f"Supabase HTTP {e.code} ({path}): {err_body}")
+        _remember_error(f"HTTP {e.code} ({path.split('?')[0]}): {err_body}")
+        if e.code == 401 and use_service and SUPABASE_KEY:
+            # Service key noto'g'ri (boshqa loyihaniki yoki noto'liq nusxa) — publishable bilan davom etamiz
+            _service_key_rejected = True
+            logger.error("SUPABASE_SERVICE_KEY rad etildi (401) — publishable kalitga o'tildi. Kalitni tekshiring!")
+            return supabase_request(method, path, payload, extra_headers)
     except Exception as e:
         logger.warning(f"Supabase request error ({path}): {e}")
+        _remember_error(f"{type(e).__name__} ({path.split('?')[0]}): {e}")
     return None
+
+
+def supabase_diagnose(user_id: int) -> dict:
+    """/status uchun: ulanish, foydalanuvchi qatori va kalit holati"""
+    ref = urllib.parse.urlsplit(SUPABASE_URL).hostname or SUPABASE_URL
+    q = urllib.parse.quote(f"tg_{user_id}")
+    rows = supabase_request("GET", f"/rest/v1/habit_progress?user_id=eq.{q}&select=user_id,habits")
+    if rows is None:
+        row_text = "tekshirib bo'lmadi"
+    elif isinstance(rows, list) and rows:
+        habits = rows[0].get("habits")
+        row_text = f"topildi ({len(habits) if isinstance(habits, list) else 0} ta odat)"
+    else:
+        row_text = "topilmadi"
+    return {
+        "project": ref.split(".")[0],
+        "key_kind": key_kind(SUPABASE_SERVICE_KEY),
+        "service_rejected": _service_key_rejected,
+        "connected": rows is not None,
+        "row": row_text,
+        "last_error": SUPABASE_LAST_ERROR["text"],
+        "last_error_at": SUPABASE_LAST_ERROR["at"],
+    }
 
 
 def parse_id_list(raw: str) -> set[int]:
@@ -217,10 +285,13 @@ def save_user(user_id: int, first_name: str = "", username: str = ""):
             logger.error(f"users.json saqlashda xatolik: {e}")
 
 
-def get_user_habits(user_id: int) -> list:
-    """Supabase dan foydalanuvchining odatlarini oladi"""
+def get_user_habits(user_id: int) -> list | None:
+    """Supabase dan foydalanuvchining odatlarini oladi.
+    Qator yo'q bo'lsa — [], Supabase xatosi bo'lsa — None (bo'sh hisobot chizmaslik uchun)."""
     q = urllib.parse.quote(f"tg_{user_id}")
     rows = supabase_request("GET", f"/rest/v1/habit_progress?user_id=eq.{q}&select=habits")
+    if rows is None:
+        return None
     if isinstance(rows, list) and rows and isinstance(rows[0].get("habits"), list):
         return rows[0]["habits"]
     return []
@@ -345,6 +416,58 @@ def days_counted(year: int, month: int) -> int:
     return calendar.monthrange(year, month)[1]
 
 
+def month_day_extremes(habit_lists: list, year: int, month: int):
+    """Oy bo'yicha eng ko'p va eng kam belgi qo'yilgan kunlar.
+    habit_lists — bir yoki bir nechta foydalanuvchining odatlar ro'yxatlari.
+    Natija: (best, worst), har biri (kun, belgilar_soni, teng_kunlar_soni) yoki None.
+    Joriy oyda bugun hali tugamagani uchun "eng kam" hisobiga kirmaydi."""
+    now = datetime.datetime.now(TIMEZONE)
+    is_current = (year, month) == (now.year, now.month)
+    last_day = days_counted(year, month)
+    if (year, month) > (now.year, now.month):
+        return None, None
+    prefix = f"{year}-{month:02d}-"
+    counts = {d: 0 for d in range(1, last_day + 1)}
+    for habits in habit_lists:
+        for h in habits or []:
+            for k, v in (h.get("records") or {}).items():
+                k = str(k)
+                if v and k.startswith(prefix):
+                    try:
+                        d = int(k[len(prefix):])
+                    except ValueError:
+                        continue
+                    if d in counts:
+                        counts[d] += 1
+
+    def pick(days, better):
+        best_day = None
+        for d in days:  # teng bo'lsa — eng oxirgi kun
+            if best_day is None or not better(counts[best_day], counts[d]):
+                best_day = d
+        if best_day is None:
+            return None
+        ties = sum(1 for d in days if counts[d] == counts[best_day]) - 1
+        return best_day, counts[best_day], ties
+
+    days = list(counts)
+    best = pick(days, lambda cur, new: cur > new)
+    if best and best[1] == 0:
+        best = None  # oyda umuman belgi yo'q
+    worst_days = [d for d in days if not (is_current and d == now.day)]
+    worst = pick(worst_days, lambda cur, new: cur < new)
+    return best, worst
+
+
+def format_day_extreme(item, month: int, total: int | None = None) -> str:
+    if not item:
+        return "—"
+    day, count, ties = item
+    value = f"{count}/{total}" if total else f"{count} ta belgi"
+    extra = f" (+{ties} kun)" if ties else ""
+    return f"*{day}-{UZ_MONTHS[month].lower()}* — {value}{extra}"
+
+
 def build_webapp_url() -> str:
     """WebApp URL'iga bot server manzilini (?api=...) qo'shadi — webapp xavfsiz API orqali saqlashi uchun"""
     if not PUBLIC_URL:
@@ -452,9 +575,22 @@ def generate_monthly_report_image(habits: list, year: int, month: int) -> io.Byt
     return buf
 
 
+LOAD_FAIL_TEXT = (
+    "⚠️ Ma'lumotlaringizni hozir bazadan o'qib bo'lmadi.\n"
+    "Progressingiz joyida — bu vaqtinchalik ulanish xatosi. Birozdan keyin qayta urinib ko'ring."
+)
+
+
 async def send_monthly_report_to_user(bot, user_id: int, year: int, month: int, extra_note: str = "", habits: list | None = None):
     if habits is None:
         habits = await asyncio.to_thread(get_user_habits, user_id)
+    if habits is None:
+        # Supabase xatosi — "odat yo'q" degan noto'g'ri bo'sh hisobot yubormaymiz
+        try:
+            await bot.send_message(chat_id=user_id, text=LOAD_FAIL_TEXT)
+        except Exception as e:
+            logger.error(f"Xato xabarini yuborib bo'lmadi ({user_id}): {e}")
+        return
     days_in_month = days_counted(year, month)
     month_prefix = f"{year}-{month:02d}-"
 
@@ -471,6 +607,12 @@ async def send_monthly_report_to_user(bot, user_id: int, year: int, month: int, 
         f"✅ Jami bajarilgan: *{total_done} / {total_possible}* (*{pct}%*)\n"
         f"📋 Faol odatlar soni: *{len(habits)}*"
     )
+    best, worst = month_day_extremes([habits], year, month)
+    if best or worst:
+        caption += (
+            f"\n🏆 Eng ko'p: {format_day_extreme(best, month, len(habits))}"
+            f"\n📉 Eng kam: {format_day_extreme(worst, month, len(habits))}"
+        )
 
     img_buf = await asyncio.to_thread(generate_monthly_report_image, habits, year, month)
     try:
@@ -508,7 +650,8 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "🎯 *Habit Tracker Pro* ilovasiga xush kelibsiz!\n\n"
         "✅ Barcha odatlaringiz va natijalaringiz doimiy bulutli bazada (Supabase) xavfsiz saqlanadi.\n"
         "⏰ Har kuni *09:00*, *15:00* va *21:00* da shaxsiy eslatmalar yuboraman.\n"
-        "📊 Istalgan payt /report yozib oylik rasmli hisobotni olishingiz mumkin!\n\n"
+        "📊 Istalgan payt /report yozib oylik rasmli hisobotni olishingiz mumkin!\n"
+        "📈 /stats — bu oydagi eng ko'p va eng kam belgi qo'yilgan kunlaringiz.\n\n"
         "Ilovani ochish uchun pastdagi tugmani bosing 👇"
     )
 
@@ -527,35 +670,106 @@ async def report_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await send_monthly_report_to_user(context.bot, user.id, now.year, now.month)
 
 
+def build_personal_stats_text(habits: list, now: datetime.datetime) -> str:
+    """Foydalanuvchining joriy oy statistikasi (/stats va /status uchun)"""
+    total = len(habits)
+    days = days_counted(now.year, now.month)
+    prefix = f"{now.year}-{now.month:02d}-"
+    today_key = now.strftime("%Y-%m-%d")
+    done = sum(1 for h in habits for k, v in (h.get("records") or {}).items() if v and str(k).startswith(prefix))
+    done_today = sum(1 for h in habits if (h.get("records") or {}).get(today_key))
+    possible = total * days
+    pct = round(done / possible * 100) if possible else 0
+    best, worst = month_day_extremes([habits], now.year, now.month)
+    return (
+        f"📅 *{UZ_MONTHS[now.month]} {now.year} — sizning statistikangiz*\n\n"
+        f"✅ Bu oy: *{done} / {possible}* (*{pct}%*)\n"
+        f"📌 Bugun: *{done_today} / {total}*\n"
+        f"🏆 Eng ko'p: {format_day_extreme(best, now.month, total)}\n"
+        f"📉 Eng kam: {format_day_extreme(worst, now.month, total)}"
+    )
+
+
+async def stats_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Hamma uchun: joriy oy statistikasi — eng ko'p va eng kam belgi qo'yilgan kunlar"""
+    user = update.effective_user
+    await asyncio.to_thread(save_user, user.id, user.first_name, user.username)
+    habits = await asyncio.to_thread(get_user_habits, user.id)
+    if habits is None:
+        await update.message.reply_text(LOAD_FAIL_TEXT)
+        return
+    if not habits:
+        await update.message.reply_text(
+            "Hozircha odatlaringiz yo'q. Ilovani ochib odat qo'shing 👇",
+            reply_markup=get_webapp_keyboard(),
+        )
+        return
+    now = datetime.datetime.now(TIMEZONE)
+    await update.message.reply_text(
+        build_personal_stats_text(habits, now),
+        parse_mode="Markdown",
+        reply_markup=get_webapp_keyboard(),
+    )
+
+
 async def status_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Baza hajmi va bot holatini ko'rsatadi (ADMIN_IDS sozlangan bo'lsa — faqat adminlarga)"""
+    """Admin uchun: baza va bot holati, Supabase diagnostikasi, barcha foydalanuvchilar statistikasi"""
     user = update.effective_user
     await asyncio.to_thread(save_user, user.id, user.first_name, user.username)
     if not is_admin(user.id):
-        await update.message.reply_text("⛔ Bu buyruq faqat administratorlar uchun.")
+        # Oddiy foydalanuvchiga — o'z statistikasi
+        await stats_cmd(update, context)
         return
+    diag = await asyncio.to_thread(supabase_diagnose, user.id)
     db_mb = await asyncio.to_thread(get_db_size_mb)
     users_count = len(await asyncio.to_thread(load_users))
-    now_str = datetime.datetime.now(TIMEZONE).strftime("%Y-%m-%d %H:%M")
+    now = datetime.datetime.now(TIMEZONE)
     db_text = f"*{db_mb} MB* / {int(DB_LIMIT_MB)} MB" if db_mb is not None else "tekshirib bo'lmadi"
 
-    await update.message.reply_text(
-        f"⚙️ *Bot va Baza Holati*\n\n"
-        f"💾 Baza hajmi: {db_text}\n"
-        f"👥 Foydalanuvchilar: *{users_count}*\n"
-        f"🕒 Toshkent vaqti: *{now_str}*\n\n"
-        f"🔐 Service key: *{'bor' if SUPABASE_SERVICE_KEY else 'yoq'}*\n"
-        f"🌐 WebApp API: *{'yoqilgan' if PUBLIC_URL else 'yoq (PUBLIC_URL topilmadi)'}*\n"
+    if diag["service_rejected"]:
+        key_text = f"*RAD ETILDI (401)* — {md(diag['key_kind'])}, publishable bilan ishlayapti"
+    elif SUPABASE_SERVICE_KEY:
+        key_text = f"*bor* ({md(diag['key_kind'])})"
+    else:
+        key_text = "*yo'q*"
+
+    api_text = "yoqilgan" if PUBLIC_URL else "yoq (PUBLIC\\_URL topilmadi)"
+    lines = [
+        "⚙️ *Bot va Baza Holati*\n",
+        f"🗄 Supabase loyiha: `{diag['project']}`",
+        f"🔌 Ulanish: *{'OK' if diag['connected'] else 'XATO'}*",
+        f"🙋 Sizning qatoringiz (tg\\_{user.id}): *{md(diag['row'])}*",
+        f"💾 Baza hajmi: {db_text}",
+        f"👥 Foydalanuvchilar: *{users_count}*",
+        f"🕒 Toshkent vaqti: *{now.strftime('%Y-%m-%d %H:%M')}*",
+        "",
+        f"🔐 Service key: {key_text}",
+        f"🌐 WebApp API: *{api_text}*",
         f"📡 Rejim: *{'webhook' if (USE_WEBHOOK and PUBLIC_URL) else 'polling'}*",
-        parse_mode="Markdown",
-    )
+    ]
+    if diag["last_error"]:
+        lines.append(f"\n⚠️ Oxirgi Supabase xatosi ({diag['last_error_at']}):\n{md(diag['last_error'])}")
+
+    my_habits = await asyncio.to_thread(get_user_habits, user.id)
+    if my_habits:
+        lines.append("\n" + build_personal_stats_text(my_habits, now))
+    all_habits = await asyncio.to_thread(get_all_habits)
+    if all_habits:
+        all_best, all_worst = month_day_extremes(list(all_habits.values()), now.year, now.month)
+        lines.append(
+            f"\n👥 *Barcha foydalanuvchilar ({len(all_habits)} ta)*\n"
+            f"🏆 Eng ko'p: {format_day_extreme(all_best, now.month)}\n"
+            f"📉 Eng kam: {format_day_extreme(all_worst, now.month)}"
+        )
+
+    await update.message.reply_text("\n".join(lines), parse_mode="Markdown")
 
 
 async def test_reminder_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Sinov eslatmasi"""
     user = update.effective_user
     await asyncio.to_thread(save_user, user.id, user.first_name, user.username)
-    habits = await asyncio.to_thread(get_user_habits, user.id)
+    habits = await asyncio.to_thread(get_user_habits, user.id) or []
     now = datetime.datetime.now(TIMEZONE)
     today_key = now.strftime("%Y-%m-%d")
     done_today = sum(1 for h in habits if (h.get("records") or {}).get(today_key))
@@ -869,6 +1083,7 @@ def build_application():
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("report", report_cmd))
     app.add_handler(CommandHandler("status", status_cmd))
+    app.add_handler(CommandHandler("stats", stats_cmd))
     app.add_handler(CommandHandler("test", test_reminder_cmd))
 
     job_queue = app.job_queue
@@ -926,6 +1141,16 @@ async def main():
                 )
             except Exception as e:
                 logger.warning(f"Menyu tugmasini sozlab bo'lmadi: {e}")
+
+        # "/" menyusida buyruqlar ro'yxati ko'rinsin
+        try:
+            await app.bot.set_my_commands([
+                BotCommand("start", "Ilovani ochish"),
+                BotCommand("stats", "Bu oy: eng ko'p va eng kam kunlar"),
+                BotCommand("report", "Oylik rasmli hisobot"),
+            ])
+        except Exception as e:
+            logger.warning(f"Buyruqlar ro'yxatini sozlab bo'lmadi: {e}")
 
         if USE_WEBHOOK and PUBLIC_URL:
             await app.bot.set_webhook(
