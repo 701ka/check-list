@@ -3,6 +3,7 @@ import io
 import sys
 import hmac
 import json
+import re
 import time
 import signal
 import asyncio
@@ -48,7 +49,8 @@ def _clean_key(raw: str) -> str:
     key = (raw or "").strip().strip('"').strip("'").strip()
     if key.lower().startswith("bearer "):
         key = key[7:].strip()
-    return key
+    # Kalitda bo'sh joy bo'lmaydi: nusxalashda o'rtasiga tushib qolgan qator tashlanishi/bo'shliqni olib tashlaymiz
+    return "".join(key.split())
 
 
 SUPABASE_SERVICE_KEY = _clean_key(os.environ.get("SUPABASE_SERVICE_KEY", ""))
@@ -155,8 +157,20 @@ def _supabase_once(key: str, method: str, path: str, data, extra_headers):
         return json.loads(raw) if raw else True
 
 
+def redact_secrets(text: str) -> str:
+    """Xato matnidan kalitlarni olib tashlaydi (masalan "Invalid header value b'sb_secret_...'")"""
+    text = str(text)
+    for k in (SUPABASE_SERVICE_KEY, SUPABASE_KEY, TOKEN):
+        if k and len(k) > 8:
+            text = text.replace(k, "***")
+    text = re.sub(r"sb_(secret|publishable)_[A-Za-z0-9_\-]*", r"sb_\1_***", text)
+    text = re.sub(r"eyJ[A-Za-z0-9_\-\.]+", "eyJ***", text)
+    text = re.sub(r"Invalid header value .*", "Invalid header value (kalitda noto'g'ri belgi bor)", text)
+    return text
+
+
 def _remember_error(text: str):
-    SUPABASE_LAST_ERROR["text"] = text[:300]
+    SUPABASE_LAST_ERROR["text"] = redact_secrets(text)[:300]
     SUPABASE_LAST_ERROR["at"] = datetime.datetime.now(TIMEZONE).strftime("%Y-%m-%d %H:%M")
 
 
@@ -172,7 +186,7 @@ def supabase_request(method: str, path: str, payload=None, extra_headers=None):
         return _supabase_once(key, method, path, data, extra_headers)
     except urllib.error.HTTPError as e:
         err_body = e.read().decode("utf-8", errors="ignore")
-        logger.warning(f"Supabase HTTP {e.code} ({path}): {err_body}")
+        logger.warning(f"Supabase HTTP {e.code} ({path}): {redact_secrets(err_body)}")
         _remember_error(f"HTTP {e.code} ({path.split('?')[0]}): {err_body}")
         if e.code == 401 and use_service and SUPABASE_KEY:
             # Service key noto'g'ri (boshqa loyihaniki yoki noto'liq nusxa) — publishable bilan davom etamiz
@@ -180,8 +194,13 @@ def supabase_request(method: str, path: str, payload=None, extra_headers=None):
             logger.error("SUPABASE_SERVICE_KEY rad etildi (401) — publishable kalitga o'tildi. Kalitni tekshiring!")
             return supabase_request(method, path, payload, extra_headers)
     except Exception as e:
-        logger.warning(f"Supabase request error ({path}): {e}")
+        logger.warning(f"Supabase request error ({path}): {redact_secrets(e)}")
         _remember_error(f"{type(e).__name__} ({path.split('?')[0]}): {e}")
+        if isinstance(e, ValueError) and use_service and SUPABASE_KEY:
+            # Kalit HTTP sarlavhaga yaroqsiz — publishable bilan davom etamiz
+            _service_key_rejected = True
+            logger.error("SUPABASE_SERVICE_KEY yaroqsiz — publishable kalitga o'tildi. Kalitni tekshiring!")
+            return supabase_request(method, path, payload, extra_headers)
     return None
 
 
@@ -727,7 +746,7 @@ async def status_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     db_text = f"*{db_mb} MB* / {int(DB_LIMIT_MB)} MB" if db_mb is not None else "tekshirib bo'lmadi"
 
     if diag["service_rejected"]:
-        key_text = f"*RAD ETILDI (401)* — {md(diag['key_kind'])}, publishable bilan ishlayapti"
+        key_text = f"*RAD ETILDI* — {md(diag['key_kind'])}, publishable bilan ishlayapti"
     elif SUPABASE_SERVICE_KEY:
         key_text = f"*bor* ({md(diag['key_kind'])})"
     else:
