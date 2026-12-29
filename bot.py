@@ -17,7 +17,7 @@ import urllib.error
 import urllib.parse
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from zoneinfo import ZoneInfo
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, WebAppInfo, MenuButtonWebApp, BotCommand
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, WebAppInfo, MenuButtonWebApp, BotCommand, InputFile
 from telegram.error import Forbidden
 from telegram.ext import ApplicationBuilder, CommandHandler, ContextTypes
 from telegram.helpers import escape_markdown
@@ -117,6 +117,9 @@ COLOR_HEX = {
     "amber": (245, 158, 11),
     "rose": (244, 63, 94),
     "cyan": (6, 182, 212),
+    "violet": (139, 92, 246),
+    "orange": (249, 115, 22),
+    "pink": (236, 72, 153),
 }
 
 _sent_cache: dict[str, set[str]] = {}
@@ -487,6 +490,234 @@ def format_day_extreme(item, month: int, total: int | None = None) -> str:
     return f"*{day}-{UZ_MONTHS[month].lower()}* — {value}{extra}"
 
 
+WEEKDAY_SHORT = ["Du", "Se", "Ch", "Pa", "Ju", "Sh", "Ya"]
+WEEKDAY_FULL = ["Dushanba", "Seshanba", "Chorshanba", "Payshanba", "Juma", "Shanba", "Yakshanba"]
+STREAK_LOOKBACK_DAYS = 800
+
+
+def habit_days(h: dict) -> set[int] | None:
+    """Odat bajariladigan hafta kunlari (0=Dushanba ... 6=Yakshanba). None — har kuni.
+    Maydon yo'q yoki noto'g'ri bo'lsa ham har kuni deb olinadi (eski ma'lumotlar o'zgarmaydi)."""
+    days = h.get("days") if isinstance(h, dict) else None
+    if not isinstance(days, list):
+        return None
+    valid = {d for d in days if isinstance(d, int) and not isinstance(d, bool) and 0 <= d <= 6}
+    if not valid or len(valid) == 7:
+        return None
+    return valid
+
+
+def is_scheduled(h: dict, day: datetime.date) -> bool:
+    days = habit_days(h)
+    return days is None or day.weekday() in days
+
+
+def is_done(h: dict, day: datetime.date) -> bool:
+    return bool((h.get("records") or {}).get(day.strftime("%Y-%m-%d")))
+
+
+def schedule_label(h: dict) -> str:
+    days = habit_days(h)
+    if days is None:
+        return "har kuni"
+    return ", ".join(WEEKDAY_SHORT[d] for d in sorted(days))
+
+
+def habit_range_stats(h: dict, start: datetime.date, end: datetime.date) -> tuple[int, int]:
+    """[start, end] oralig'ida (done, possible). Faqat rejadagi kunlar hisoblanadi."""
+    done = possible = 0
+    day = start
+    while day <= end:
+        if is_scheduled(h, day):
+            possible += 1
+            if is_done(h, day):
+                done += 1
+        day += datetime.timedelta(days=1)
+    return done, possible
+
+
+def month_range(year: int, month: int) -> tuple[datetime.date, datetime.date]:
+    return datetime.date(year, month, 1), datetime.date(year, month, days_counted(year, month))
+
+
+def habit_month_stats(h: dict, year: int, month: int) -> tuple[int, int]:
+    start, end = month_range(year, month)
+    return habit_range_stats(h, start, end)
+
+
+def habit_streaks(h: dict, today: datetime.date) -> tuple[int, int]:
+    """(joriy streak, eng uzun streak) — rejadagi kunlar ketma-ketligi.
+    Bugun hali belgilanmagan bo'lsa joriy streak uzilmaydi (kecha bo'yicha hisoblanadi)."""
+    recs = h.get("records") or {}
+    dates = []
+    for k, v in recs.items():
+        if not v:
+            continue
+        try:
+            dates.append(datetime.date.fromisoformat(str(k)[:10]))
+        except ValueError:
+            continue
+    if not dates:
+        return 0, 0
+    start = max(min(dates), today - datetime.timedelta(days=STREAK_LOOKBACK_DAYS))
+    best = run = 0
+    day = start
+    while day <= today:
+        if is_scheduled(h, day):
+            if is_done(h, day):
+                run += 1
+                best = max(best, run)
+            elif day != today:
+                run = 0
+        day += datetime.timedelta(days=1)
+    return run, best
+
+
+def format_date_range(start: datetime.date, end: datetime.date) -> str:
+    if start.month == end.month:
+        return f"{start.day}–{end.day}-{UZ_MONTHS[end.month].lower()}"
+    return f"{start.day}-{UZ_MONTHS[start.month].lower()} – {end.day}-{UZ_MONTHS[end.month].lower()}"
+
+
+def build_weekly_summary_text(habits: list, today: datetime.date) -> str | None:
+    """Joriy hafta (Dushanba–bugun) xulosasi. Odat yo'q yoki rejada kun bo'lmasa None."""
+    if not habits:
+        return None
+    week_start = today - datetime.timedelta(days=today.weekday())
+    prev_start = week_start - datetime.timedelta(days=7)
+    prev_end = week_start - datetime.timedelta(days=1)
+
+    rows = []
+    total_done = total_possible = prev_done = prev_possible = 0
+    for h in habits:
+        d, p = habit_range_stats(h, week_start, today)
+        pd, pp = habit_range_stats(h, prev_start, prev_end)
+        total_done += d
+        total_possible += p
+        prev_done += pd
+        prev_possible += pp
+        if p:
+            rows.append((d / p, d, p, str(h.get("name") or "Odat")))
+    if not total_possible:
+        return None
+
+    pct = round(total_done / total_possible * 100)
+    lines = [
+        f"📊 *Haftalik xulosa* ({format_date_range(week_start, today)})\n",
+        f"✅ Bajarildi: *{total_done} / {total_possible}* (*{pct}%*)",
+    ]
+    if prev_possible:
+        diff = pct - round(prev_done / prev_possible * 100)
+        sign = "+" if diff > 0 else ""
+        trend = "📈" if diff > 0 else ("📉" if diff < 0 else "➖")
+        lines.append(f"{trend} O'tgan haftaga nisbatan: *{sign}{diff}%*")
+
+    rows.sort(key=lambda r: (r[0], r[1]))
+    best = rows[-1]
+    lines.append(f"🏆 Eng yaxshi odat: *{md(best[3])}* — {best[1]}/{best[2]}")
+    worst = rows[0]
+    if len(rows) > 1 and worst[0] < 1 and worst is not best:
+        lines.append(f"🎯 E'tibor bering: *{md(worst[3])}* — {worst[1]}/{worst[2]}")
+
+    day_counts = []
+    day = week_start
+    while day <= today:
+        day_counts.append((sum(1 for h in habits if is_done(h, day)), day))
+        day += datetime.timedelta(days=1)
+    top_count, top_day = max(day_counts, key=lambda x: (x[0], x[1]))
+    if top_count:
+        lines.append(f"📅 Eng faol kun: *{WEEKDAY_FULL[top_day.weekday()]}* — {top_count} ta belgi")
+
+    streaks = [(habit_streaks(h, today)[0], str(h.get("name") or "Odat")) for h in habits]
+    top_streak = max(streaks, key=lambda x: x[0])
+    if top_streak[0] >= 2:
+        lines.append(f"🔥 Eng uzun streak: *{md(top_streak[1])}* — {top_streak[0]} kun")
+
+    if pct >= 90:
+        lines.append("\nAjoyib hafta! Shu ruhda davom eting 🌟")
+    elif pct >= 60:
+        lines.append("\nYaxshi natija! Yangi haftada yanada yuqoriroq 💪")
+    else:
+        lines.append("\nYangi hafta — yangi imkoniyat. Kichik qadamlardan boshlang 🌱")
+    return "\n".join(lines)
+
+
+def build_export_csv(habits: list) -> bytes:
+    """Excel'da ochiladigan CSV: har bir kun — qator, har bir odat — ustun.
+    1 = bajarildi, 0 = rejada edi lekin bajarilmadi, bo'sh = rejada yo'q."""
+    import csv
+    today = datetime.datetime.now(TIMEZONE).date()
+    dates = []
+    for h in habits:
+        for k, v in (h.get("records") or {}).items():
+            try:
+                dates.append(datetime.date.fromisoformat(str(k)[:10]))
+            except ValueError:
+                pass
+    start = min(dates) if dates else today
+    out = io.StringIO()
+    w = csv.writer(out)
+    w.writerow(["Sana", "Hafta kuni"] + [str(h.get("name") or "Odat") for h in habits])
+    day = start
+    while day <= today:
+        row = [day.isoformat(), WEEKDAY_FULL[day.weekday()]]
+        for h in habits:
+            if is_done(h, day):
+                row.append(1)
+            elif is_scheduled(h, day):
+                row.append(0)
+            else:
+                row.append("")
+        w.writerow(row)
+        day += datetime.timedelta(days=1)
+    return ("\ufeff" + out.getvalue()).encode("utf-8")  # BOM — Excel o'zbekcha harflarni to'g'ri ko'rsatadi
+
+
+def build_export_json(habits: list, user_id: int) -> bytes:
+    payload = {
+        "app": "Habit Tracker",
+        "exported_at": datetime.datetime.now(TIMEZONE).isoformat(timespec="seconds"),
+        "user": f"tg_{user_id}",
+        "habits": habits,
+    }
+    return json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
+
+
+async def send_export_files(bot, user_id: int, habits: list, fmt: str = "both"):
+    stamp = datetime.datetime.now(TIMEZONE).strftime("%Y-%m-%d")
+    if fmt in ("csv", "both"):
+        await bot.send_document(
+            chat_id=user_id,
+            document=InputFile(io.BytesIO(build_export_csv(habits)), filename=f"odatlar_{stamp}.csv"),
+            caption="📄 Odatlaringiz jadvali (Excel'da ochiladi). 1 — bajarildi, 0 — bajarilmadi.",
+        )
+    if fmt in ("json", "both"):
+        await bot.send_document(
+            chat_id=user_id,
+            document=InputFile(io.BytesIO(build_export_json(habits, user_id)), filename=f"odatlar_{stamp}.json"),
+            caption="🗂 To'liq zaxira nusxa (JSON).",
+        )
+
+
+def build_share_caption(habits: list, now: datetime.datetime) -> str:
+    total_done = total_possible = 0
+    for h in habits:
+        d, p = habit_month_stats(h, now.year, now.month)
+        total_done += d
+        total_possible += p
+    pct = round(total_done / total_possible * 100) if total_possible else 0
+    top = max((habit_streaks(h, now.date())[0] for h in habits), default=0)
+    parts = [f"📊 {UZ_MONTHS[now.month]} oyidagi natijam: {pct}%"]
+    if top >= 2:
+        parts.append(f"🔥 Eng uzun streak: {top} kun")
+    if BOT_USERNAME:
+        parts.append(f"Siz ham odatlaringizni kuzating: https://t.me/{BOT_USERNAME}")
+    return "\n".join(parts)
+
+
+BOT_USERNAME = ""
+
+
 def build_webapp_url() -> str:
     """WebApp URL'iga bot server manzilini (?api=...) qo'shadi — webapp xavfsiz API orqali saqlashi uchun"""
     if not PUBLIC_URL:
@@ -494,6 +725,8 @@ def build_webapp_url() -> str:
     parts = urllib.parse.urlsplit(WEBAPP_URL)
     query = dict(urllib.parse.parse_qsl(parts.query))
     query["api"] = PUBLIC_URL
+    if BOT_USERNAME:
+        query["bot"] = BOT_USERNAME  # ilovadagi "Ulashish" havolasi uchun
     return urllib.parse.urlunsplit(parts._replace(query=urllib.parse.urlencode(query)))
 
 
@@ -508,8 +741,6 @@ def generate_monthly_report_image(habits: list, year: int, month: int) -> io.Byt
     if not HAS_PIL:
         return None
 
-    days_in_month = days_counted(year, month)
-    month_prefix = f"{year}-{month:02d}-"
     width = 820
     row_h = 54
     header_h = 165
@@ -536,13 +767,9 @@ def generate_monthly_report_image(habits: list, year: int, month: int) -> io.Byt
     month_title = f"{UZ_MONTHS[month]} {year} — Oylik Hisobot"
     draw.text((46, 38), month_title, fill=(248, 250, 252), font=font_title)
 
-    total_possible = len(habits) * days_in_month
-    total_done = 0
-    for h in habits:
-        recs = h.get("records") or {}
-        for k, v in recs.items():
-            if v and str(k).startswith(month_prefix):
-                total_done += 1
+    stats = [habit_month_stats(h, year, month) for h in habits]
+    total_done = sum(d for d, _ in stats)
+    total_possible = sum(p for _, p in stats)
 
     overall_pct = round((total_done / total_possible) * 100) if total_possible > 0 else 0
     draw.text(
@@ -564,9 +791,8 @@ def generate_monthly_report_image(habits: list, year: int, month: int) -> io.Byt
         for idx, h in enumerate(habits):
             name = str(h.get("name", "Odat"))[:30]
             color_rgb = COLOR_HEX.get(h.get("color", "indigo"), (99, 102, 241))
-            recs = h.get("records") or {}
-            done = sum(1 for k, v in recs.items() if v and str(k).startswith(month_prefix))
-            pct = min(100, round((done / days_in_month) * 100)) if days_in_month > 0 else 0
+            done, possible = stats[idx]
+            pct = min(100, round((done / possible) * 100)) if possible > 0 else 0
 
             # Qator foni
             draw.rounded_rectangle([24, y, width - 24, y + 42], radius=10, fill=(30, 41, 59))
@@ -583,7 +809,7 @@ def generate_monthly_report_image(habits: list, year: int, month: int) -> io.Byt
                 draw.rounded_rectangle([bar_x1, y + 14, fill_x2, y + 28], radius=7, fill=color_rgb)
 
             # Raqamlar
-            draw.text((705, y + 11), f"{done}/{days_in_month} ({pct}%)", fill=(203, 213, 225), font=font_small)
+            draw.text((705, y + 11), f"{done}/{possible} ({pct}%)", fill=(203, 213, 225), font=font_small)
             y += row_h
 
     draw.text((46, height - 34), "Habit Tracker Pro • Doimiy progress hisoboti", fill=(100, 116, 139), font=font_small)
@@ -610,14 +836,9 @@ async def send_monthly_report_to_user(bot, user_id: int, year: int, month: int, 
         except Exception as e:
             logger.error(f"Xato xabarini yuborib bo'lmadi ({user_id}): {e}")
         return
-    days_in_month = days_counted(year, month)
-    month_prefix = f"{year}-{month:02d}-"
-
-    total_possible = len(habits) * days_in_month
-    total_done = sum(
-        1 for h in habits for k, v in (h.get("records") or {}).items()
-        if v and str(k).startswith(month_prefix)
-    )
+    stats = [habit_month_stats(h, year, month) for h in habits]
+    total_done = sum(d for d, _ in stats)
+    total_possible = sum(p for _, p in stats)
     pct = round((total_done / total_possible) * 100) if total_possible > 0 else 0
 
     caption = (
@@ -670,7 +891,8 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "✅ Barcha odatlaringiz va natijalaringiz doimiy bulutli bazada (Supabase) xavfsiz saqlanadi.\n"
         "⏰ Har kuni *09:00*, *15:00* va *21:00* da shaxsiy eslatmalar yuboraman.\n"
         "📊 Istalgan payt /report yozib oylik rasmli hisobotni olishingiz mumkin!\n"
-        "📈 /stats — bu oydagi eng ko'p va eng kam belgi qo'yilgan kunlaringiz.\n\n"
+        "📈 /stats — bu oy statistikasi va streaklar, /week — haftalik xulosa.\n"
+        "💾 /export — ma'lumotlaringizni fayl ko'rinishida yuklab olish.\n\n"
         "Ilovani ochish uchun pastdagi tugmani bosing 👇"
     )
 
@@ -691,22 +913,30 @@ async def report_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 def build_personal_stats_text(habits: list, now: datetime.datetime) -> str:
     """Foydalanuvchining joriy oy statistikasi (/stats va /status uchun)"""
-    total = len(habits)
-    days = days_counted(now.year, now.month)
-    prefix = f"{now.year}-{now.month:02d}-"
-    today_key = now.strftime("%Y-%m-%d")
-    done = sum(1 for h in habits for k, v in (h.get("records") or {}).items() if v and str(k).startswith(prefix))
-    done_today = sum(1 for h in habits if (h.get("records") or {}).get(today_key))
-    possible = total * days
+    today = now.date()
+    stats = [habit_month_stats(h, now.year, now.month) for h in habits]
+    done = sum(d for d, _ in stats)
+    possible = sum(p for _, p in stats)
     pct = round(done / possible * 100) if possible else 0
+    planned_today = [h for h in habits if is_scheduled(h, today)]
+    done_today = sum(1 for h in planned_today if is_done(h, today))
     best, worst = month_day_extremes([habits], now.year, now.month)
-    return (
-        f"📅 *{UZ_MONTHS[now.month]} {now.year} — sizning statistikangiz*\n\n"
-        f"✅ Bu oy: *{done} / {possible}* (*{pct}%*)\n"
-        f"📌 Bugun: *{done_today} / {total}*\n"
-        f"🏆 Eng ko'p: {format_day_extreme(best, now.month, total)}\n"
-        f"📉 Eng kam: {format_day_extreme(worst, now.month, total)}"
+    lines = [
+        f"📅 *{UZ_MONTHS[now.month]} {now.year} — sizning statistikangiz*\n",
+        f"✅ Bu oy: *{done} / {possible}* (*{pct}%*)",
+        f"📌 Bugun: *{done_today} / {len(planned_today)}*",
+        f"🏆 Eng ko'p: {format_day_extreme(best, now.month, len(habits))}",
+        f"📉 Eng kam: {format_day_extreme(worst, now.month, len(habits))}",
+    ]
+    streaks = sorted(
+        ((habit_streaks(h, today), str(h.get("name") or "Odat")) for h in habits),
+        key=lambda x: x[0][0], reverse=True,
     )
+    streak_lines = [f"• {md(name)} — *{cur}* kun (rekord: {best_s})" for (cur, best_s), name in streaks[:5] if cur or best_s]
+    if streak_lines:
+        lines.append("\n🔥 *Streaklar*")
+        lines.extend(streak_lines)
+    return "\n".join(lines)
 
 
 async def stats_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -727,6 +957,36 @@ async def stats_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         build_personal_stats_text(habits, now),
         parse_mode="Markdown",
+        reply_markup=get_webapp_keyboard(),
+    )
+
+
+async def export_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Odatlarni CSV va JSON fayl ko'rinishida yuboradi"""
+    user = update.effective_user
+    await asyncio.to_thread(save_user, user.id, user.first_name, user.username)
+    habits = await asyncio.to_thread(get_user_habits, user.id)
+    if habits is None:
+        await update.message.reply_text(LOAD_FAIL_TEXT)
+        return
+    if not habits:
+        await update.message.reply_text("Hozircha eksport qilinadigan odat yo'q.")
+        return
+    await send_export_files(context.bot, user.id, habits)
+
+
+async def week_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Joriy hafta xulosasi (yakshanbani kutmasdan)"""
+    user = update.effective_user
+    await asyncio.to_thread(save_user, user.id, user.first_name, user.username)
+    habits = await asyncio.to_thread(get_user_habits, user.id)
+    if habits is None:
+        await update.message.reply_text(LOAD_FAIL_TEXT)
+        return
+    text = build_weekly_summary_text(habits, datetime.datetime.now(TIMEZONE).date())
+    await update.message.reply_text(
+        text or "Bu hafta uchun hali ma'lumot yo'q. Ilovada odat qo'shing 👇",
+        parse_mode="Markdown" if text else None,
         reply_markup=get_webapp_keyboard(),
     )
 
@@ -830,13 +1090,25 @@ async def dispatch_reminder(bot, period: str):
         try:
             habits = all_habits.get(user_id, [])
             status_line = ""
-            if habits:
-                done_today = sum(1 for h in habits if (h.get("records") or {}).get(today_str))
-                left = len(habits) - done_today
+            planned = [h for h in habits if is_scheduled(h, now.date())]
+            if planned:
+                done_today = sum(1 for h in planned if is_done(h, now.date()))
+                left = len(planned) - done_today
                 if left == 0:
-                    status_line = f"\n\n🎉 *Ajoyib!* Bugungi barcha *{len(habits)}* ta odat bajarildi!"
+                    status_line = f"\n\n🎉 *Ajoyib!* Bugungi barcha *{len(planned)}* ta odat bajarildi!"
                 else:
-                    status_line = f"\n\n📌 Bugun *{done_today}/{len(habits)}* bajarildi — yana *{left}* ta odat qoldi!"
+                    status_line = f"\n\n📌 Bugun *{done_today}/{len(planned)}* bajarildi — yana *{left}* ta odat qoldi!"
+                    if period == "evening":
+                        at_risk = []
+                        for h in planned:
+                            if not is_done(h, now.date()):
+                                cur, _ = habit_streaks(h, now.date())
+                                if cur >= 2:
+                                    at_risk.append(f"*{md(h.get('name') or 'Odat')}* ({cur} kun)")
+                        if at_risk:
+                            status_line += "\n🔥 Streak xavf ostida: " + ", ".join(at_risk[:3])
+            elif habits:
+                status_line = "\n\n😌 Bugun rejada odat yo'q — dam oling!"
 
             text = f"{title}\n\n{body}{status_line}"
             await bot.send_message(
@@ -863,6 +1135,47 @@ async def send_daily_reminder(context: ContextTypes.DEFAULT_TYPE):
 MAINTENANCE_SLOT = ("maintenance", 9, 5)
 
 
+WEEKLY_SLOT = ("weekly", 20, 30)  # har yakshanba 20:30 (Toshkent)
+
+
+async def run_weekly_summary(bot):
+    """Yakshanba kuni har bir foydalanuvchiga haftalik xulosa yuboradi"""
+    now = datetime.datetime.now(TIMEZONE)
+    if now.weekday() != 6:
+        return
+    today_str = now.strftime("%Y-%m-%d")
+    await ensure_sent_loaded(today_str)
+    if WEEKLY_SLOT[0] in load_sent_for_date(today_str):
+        return
+    mark_sent(today_str, WEEKLY_SLOT[0])
+
+    users = await asyncio.to_thread(load_users)
+    all_habits = await asyncio.to_thread(get_all_habits)
+    if all_habits is None:
+        # Baza vaqtincha ishlamayapti — keyingi tekshiruvda qayta urinamiz
+        unmark_sent(today_str, WEEKLY_SLOT[0])
+        logger.warning("Haftalik xulosa: odatlarni yuklab bo'lmadi, keyinroq qayta urinamiz.")
+        return
+    sent = 0
+    for uid in list(users):
+        text = build_weekly_summary_text(all_habits.get(uid, []), now.date())
+        if not text:
+            continue
+        try:
+            await bot.send_message(chat_id=uid, text=text, parse_mode="Markdown", reply_markup=get_webapp_keyboard())
+            sent += 1
+        except Forbidden:
+            await asyncio.to_thread(remove_user, uid)
+        except Exception as e:
+            logger.error(f"Haftalik xulosa yuborilmadi ({uid}): {e}")
+        await asyncio.sleep(BROADCAST_DELAY_SEC)
+    logger.info(f"Haftalik xulosa {sent} foydalanuvchiga yuborildi.")
+
+
+async def weekly_summary_job(context: ContextTypes.DEFAULT_TYPE):
+    await run_weekly_summary(context.bot)
+
+
 async def check_missed_reminders(context: ContextTypes.DEFAULT_TYPE):
     """Render uxlab qolib o'tkazib yuborilgan eslatmalarni 90 daqiqalik oynada tutib yuboradi"""
     now = datetime.datetime.now(TIMEZONE)
@@ -870,8 +1183,10 @@ async def check_missed_reminders(context: ContextTypes.DEFAULT_TYPE):
     await ensure_sent_loaded(today_str)
     sent_today = load_sent_for_date(today_str)
 
-    for period, hour, minute in REMINDER_SLOTS + [MAINTENANCE_SLOT]:
+    for period, hour, minute in REMINDER_SLOTS + [MAINTENANCE_SLOT, WEEKLY_SLOT]:
         if period in sent_today:
+            continue
+        if period == WEEKLY_SLOT[0] and now.weekday() != 6:
             continue
         slot_dt = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
         diff_minutes = (now - slot_dt).total_seconds() / 60.0
@@ -879,6 +1194,8 @@ async def check_missed_reminders(context: ContextTypes.DEFAULT_TYPE):
             logger.info(f"O'tkazib yuborilgan '{period}' ({diff_minutes:.1f} daq kechikish), bajarilmoqda...")
             if period == MAINTENANCE_SLOT[0]:
                 await run_daily_maintenance(context.bot)
+            elif period == WEEKLY_SLOT[0]:
+                await run_weekly_summary(context.bot)
             else:
                 await dispatch_reminder(context.bot, period)
 
@@ -993,6 +1310,49 @@ _APP = None   # telegram Application (webhook uchun)
 _LOOP = None  # asosiy asyncio loop
 
 
+def run_on_bot_loop(coro, timeout: float = 60):
+    """HTTP oqimidan Telegram'ga xabar yuborish (asosiy asyncio loop'da bajariladi)"""
+    if _APP is None or _LOOP is None:
+        coro.close()
+        raise RuntimeError("bot hali ishga tushmagan")
+    return asyncio.run_coroutine_threadsafe(coro, _LOOP).result(timeout)
+
+
+def api_user_habits(tg_id: int) -> list | None:
+    return get_user_habits(tg_id)
+
+
+def api_share(tg_id: int) -> tuple[int, dict]:
+    habits = api_user_habits(tg_id)
+    if habits is None:
+        return 502, {"error": "storage unavailable"}
+    now = datetime.datetime.now(TIMEZONE)
+
+    async def _send():
+        caption = build_share_caption(habits, now)
+        img = await asyncio.to_thread(generate_monthly_report_image, habits, now.year, now.month)
+        hint = "\n\n👆 Bu xabarni do'stlaringizga forward qiling yoki story'ga joylang."
+        if img:
+            await _APP.bot.send_photo(chat_id=tg_id, photo=img, caption=caption + hint)
+        else:
+            await _APP.bot.send_message(chat_id=tg_id, text=caption + hint)
+
+    run_on_bot_loop(_send())
+    return 200, {"ok": True, "text": build_share_caption(habits, now)}
+
+
+def api_export(tg_id: int, fmt: str) -> tuple[int, dict]:
+    if fmt not in ("csv", "json", "both"):
+        return 400, {"error": "bad format"}
+    habits = api_user_habits(tg_id)
+    if habits is None:
+        return 502, {"error": "storage unavailable"}
+    if not habits:
+        return 400, {"error": "no habits"}
+    run_on_bot_loop(send_export_files(_APP.bot, tg_id, habits, fmt))
+    return 200, {"ok": True}
+
+
 class BotHTTPHandler(BaseHTTPRequestHandler):
     server_version = "HabitTracker/1.0"
 
@@ -1069,6 +1429,29 @@ class BotHTTPHandler(BaseHTTPRequestHandler):
                 return self._json(502, {"error": "save failed"})
             return self._json(200, {"ok": True})
 
+        if path in ("/api/share", "/api/export"):
+            user = self._auth_user()
+            if not user:
+                return self._json(401, {"error": "invalid init data"})
+            raw = self._read_body()
+            try:
+                body = json.loads(raw.decode("utf-8")) if raw else {}
+            except Exception:
+                body = {}
+            if not isinstance(body, dict):
+                body = {}
+            try:
+                if path == "/api/share":
+                    code, obj = api_share(int(user["id"]))
+                else:
+                    code, obj = api_export(int(user["id"]), str(body.get("format") or "both"))
+            except Forbidden:
+                code, obj = 403, {"error": "bot blocked"}
+            except Exception as e:
+                logger.error(f"{path} xatosi: {redact_secrets(e)}")
+                code, obj = 502, {"error": "send failed"}
+            return self._json(code, obj)
+
         if path == WEBHOOK_PATH and USE_WEBHOOK:
             if not hmac.compare_digest(self.headers.get("X-Telegram-Bot-Api-Secret-Token", ""), WEBHOOK_SECRET):
                 return self._send(403)
@@ -1103,6 +1486,8 @@ def build_application():
     app.add_handler(CommandHandler("report", report_cmd))
     app.add_handler(CommandHandler("status", status_cmd))
     app.add_handler(CommandHandler("stats", stats_cmd))
+    app.add_handler(CommandHandler("week", week_cmd))
+    app.add_handler(CommandHandler("export", export_cmd))
     app.add_handler(CommandHandler("test", test_reminder_cmd))
 
     job_queue = app.job_queue
@@ -1124,6 +1509,14 @@ def build_application():
         job_kwargs=job_kwargs,
     )
 
+    # Har kuni ishga tushadi, lekin faqat yakshanba yuboradi (PTB'da hafta kunlari raqamlanishi chalkash)
+    job_queue.run_daily(
+        weekly_summary_job,
+        time=datetime.time(hour=WEEKLY_SLOT[1], minute=WEEKLY_SLOT[2], tzinfo=TIMEZONE),
+        name="weekly_summary",
+        job_kwargs=job_kwargs,
+    )
+
     job_queue.run_repeating(
         check_missed_reminders,
         interval=180,
@@ -1134,7 +1527,7 @@ def build_application():
 
 
 async def main():
-    global _APP, _LOOP
+    global _APP, _LOOP, BOT_USERNAME
     # Port darhol ochilishi kerak (Render health-check), shuning uchun HTTP server birinchi
     threading.Thread(target=run_http_server, daemon=True).start()
 
@@ -1151,6 +1544,7 @@ async def main():
 
     async with app:
         await app.start()
+        BOT_USERNAME = app.bot.username or ""
 
         if PUBLIC_URL:
             # Menyu tugmasi ham API manzili bilan ochilsin (ma'lumot xavfsiz API orqali saqlanadi)
@@ -1165,8 +1559,10 @@ async def main():
         try:
             await app.bot.set_my_commands([
                 BotCommand("start", "Ilovani ochish"),
-                BotCommand("stats", "Bu oy: eng ko'p va eng kam kunlar"),
+                BotCommand("stats", "Bu oy: statistika va streaklar"),
+                BotCommand("week", "Haftalik xulosa"),
                 BotCommand("report", "Oylik rasmli hisobot"),
+                BotCommand("export", "Ma'lumotlarni yuklab olish (CSV/JSON)"),
             ])
         except Exception as e:
             logger.warning(f"Buyruqlar ro'yxatini sozlab bo'lmadi: {e}")

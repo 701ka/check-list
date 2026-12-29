@@ -2,6 +2,27 @@
 
 Telegram Mini App (`index.html`, Vercel) + Telegram bot (`bot.py`, Render/Docker) + Supabase.
 
+## Imkoniyatlar
+
+- **Bugun** — bugungi odatlar katta kartochkalarda, hafta tasmasi (oxirgi 7 kunni ham belgilash mumkin), kun yakunida konfetti.
+- **Oy** — oylik jadval, trend, eng ko'p/kam kunlar, tahrirlash (tartib, nom, o'chirish → "Qaytarish").
+- **Statistika** — haftalik natija, streaklar, ulashish va eksport (CSV/JSON).
+- **Har kunlik bo'lmagan odatlar** — odatga hafta kunlari (`days`, 0=Dushanba…6=Yakshanba) beriladi; foiz va streak faqat shu kunlar bo'yicha. Maydon yo'q bo'lsa — har kuni (eski ma'lumotlar o'zgarmaydi).
+- **Telegram mavzusi** — ranglar va qorong'i rejim Telegram'ga avtomatik moslashadi.
+
+## Bot buyruqlari
+
+| Buyruq | Kim uchun | Nima qiladi |
+|---|---|---|
+| `/start` | hamma | Ilovani ochish tugmasi |
+| `/stats` | hamma | Bu oy foizi, bugun, eng ko'p/kam kun, streaklar |
+| `/week` | hamma | Joriy hafta xulosasi |
+| `/report` | hamma | Oylik rasmli hisobot |
+| `/export` | hamma | CSV va JSON fayllar |
+| `/status` | admin | Baza, Supabase diagnostikasi, barcha foydalanuvchilar statistikasi |
+
+Avtomatik: 09:00 / 15:00 / 21:00 eslatmalar (kechqurun — streak xavfi), yakshanba 20:30 haftalik xulosa, oyning 1-kuni oylik hisobot.
+
 ## Render muhit o'zgaruvchilari
 
 | O'zgaruvchi | Majburiy | Tavsif |
